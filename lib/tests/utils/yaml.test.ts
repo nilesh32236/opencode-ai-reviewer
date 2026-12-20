@@ -41,7 +41,7 @@ function restorePollutionMarker(saved: { hadMarker: boolean; prior: unknown }): 
 // @since NEXT: regression coverage for js-yaml prototype-pollution hardening.
 describe('parseConfigYaml', () => {
   it('documents the js-yaml safe floor version', () => {
-    expect(JS_YAML_SAFE_FLOOR).toBe('4.3.0');
+    expect(JS_YAML_SAFE_FLOOR).toBe('4.3.3');
   });
 
   it('strips __proto__ keys without polluting Object.prototype', () => {
@@ -79,6 +79,19 @@ describe('parseConfigYaml', () => {
 
   it('fails open to null on parser errors', () => {
     expect(parseConfigYaml('invalid: [yaml: broken')).toBeNull();
+  });
+
+  it('handles alias fan-out without throwing (GHSA-2xrw-5p2q-h55j)', () => {
+    const aliases = Array.from({ length: 64 }, () => '*a');
+    const content = [
+      'base: &a ["x"]',
+      'review:',
+      '  systemPrompt: "ok"',
+      '  items:',
+      ...aliases.map((alias) => `    - ${alias}`),
+    ].join('\n');
+    expect(() => parseConfigYaml(content)).not.toThrow();
+    expect(parseConfigYaml(content)?.review).toBeDefined();
   });
 
   it('returns null for empty, scalar, and array documents', () => {

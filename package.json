@@ -10,6 +10,11 @@
     "url": "https://github.com/nilesh32236/opencode-ai-reviewer"
   },
   "packageManager": "pnpm@10.8.0",
+  "pnpm": {
+    "overrides": {
+      "js-yaml@^4": "^4.3.3"
+    }
+  },
   "scripts": {
     "build": "pnpm --recursive build",
     "test": "pnpm --recursive test",
