@@ -3,12 +3,13 @@ import yaml from 'js-yaml';
 
 /**
  * Minimum safe js-yaml version guarding against known prototype-pollution
- * advisories. The `js-yaml` dependency range in `package.json` (`^4.3.0`)
+ * and alias fan-out memory-exhaustion advisories (GHSA-2xrw-5p2q-h55j, fixed
+ * in 4.3.3). The `js-yaml` dependency range in `package.json` (`^4.3.3`)
  * must never be widened below this floor.
  *
  * @since NEXT
  */
-export const JS_YAML_SAFE_FLOOR = '4.3.0';
+export const JS_YAML_SAFE_FLOOR = '4.3.3';
 
 /**
  * Object keys that must never be copied out of parsed YAML. `__proto__` is

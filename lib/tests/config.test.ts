@@ -77,7 +77,7 @@ fix:
     });
 
     // @since NEXT: prototype-pollution regression test for js-yaml parsing
-    // (safe floor: js-yaml ^4.3.0). A malicious PR-editable config must not
+    // (safe floor: js-yaml ^4.3.3). A malicious PR-editable config must not
     // pollute Object.prototype, and benign keys must still load.
     it('does not pollute prototype from __proto__ YAML payload', () => {
       fs.writeFileSync(
