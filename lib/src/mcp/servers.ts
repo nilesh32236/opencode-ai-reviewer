@@ -26,6 +26,9 @@ const fallbackLogger = new Logger('MCPManager');
  * Exact pinned versions of MCP server npm packages.
  * Pinning prevents `npx` from auto-installing the latest release, mitigating
  * supply-chain attacks via compromised or typosquatted packages (audit 4.2).
+ * `@modelcontextprotocol/server-github` is archived and retained only for
+ * explicit legacy configs; the default GitHub server resolves the official
+ * `github/github-mcp-server` binary instead.
  *
  * Warn-only CI check `.github/scripts/check-mcp-pins.sh` verifies these pins
  * against `pnpm-lock.yaml` (fail-open, never fails the build).
@@ -309,19 +312,83 @@ export function context7Server(): MCPServerConfig {
 /** Tracks whether the third-party-token warning has been emitted (log once). */
 let githubTokenWarningLogged = false;
 
+/** Tracks whether the legacy GitHub MCP package deprecation warning was emitted. */
+let legacyGithubPackageWarningLogged = false;
+
+/** Legacy archived npm package name for the default GitHub MCP server. */
+export const LEGACY_GITHUB_MCP_PACKAGE = '@modelcontextprotocol/server-github';
+
 /**
- * Reset the log-once flag for the GitHub MCP token warning.
+ * Reset the log-once flags for the GitHub MCP warnings.
  * Test-only helper so warning assertions stay order-independent within a
  * single process.
+ * @since NEXT
  */
 export function resetGithubMCPWarningForTesting(): void {
   githubTokenWarningLogged = false;
+  legacyGithubPackageWarningLogged = false;
 }
 
 /**
- * GitHub MCP server — provides repository-aware context.
- * Reads files, searches code, understands PR structure.
- * Package version is pinned to mitigate supply-chain attacks (audit 4.2).
+ * Reset only the legacy GitHub MCP package deprecation warning flag.
+ * @since NEXT
+ */
+export function resetLegacyGithubMcpWarningForTesting(): void {
+  legacyGithubPackageWarningLogged = false;
+}
+
+/**
+ * Whether a local command vector explicitly references the archived
+ * `@modelcontextprotocol/server-github` npm package.
+ * @param command - Configured MCP command vector.
+ * @returns True when the legacy package is present.
+ * @since NEXT
+ */
+export function containsLegacyGithubMcpPackage(command: readonly string[]): boolean {
+  return findAllNpxPackageSpecs(command).some((spec) => spec.name === LEGACY_GITHUB_MCP_PACKAGE);
+}
+
+/**
+ * Emit a one-time deprecation warning for explicit legacy GitHub MCP package
+ * configuration. Custom setups continue to work unchanged.
+ * @param logger - Optional logger for the warning.
+ * @returns Nothing.
+ * @since NEXT
+ */
+export function warnLegacyGithubMcpPackageOnce(logger?: WarnLogger): void {
+  if (legacyGithubPackageWarningLogged) return;
+  legacyGithubPackageWarningLogged = true;
+  (logger ?? fallbackLogger).warn(
+    `MCP package "${LEGACY_GITHUB_MCP_PACKAGE}" is deprecated/archived and no longer the default GitHub MCP server — ` +
+      'the official github/github-mcp-server is used by default. Your explicit legacy configuration will still run; ' +
+      'migrate to the official server to avoid an unmaintained dependency.',
+  );
+}
+
+/**
+ * Build the default managed GitHub MCP marker. Resolution/download happens
+ * lazily in `MCPManager.connect()` so disabled MCP runs perform no network
+ * fetch.
+ * @param token - GitHub personal access token for the server environment.
+ * @returns Managed MCPServerConfig marker for the official GitHub MCP server.
+ * @since NEXT
+ */
+export function officialGithubMcpServer(token: string): MCPServerConfig {
+  return {
+    name: 'github',
+    type: 'local',
+    managed: 'official-github',
+    environment: {
+      GITHUB_TOKEN: token,
+    },
+  };
+}
+
+/**
+ * Legacy GitHub MCP server — provides repository-aware context via the
+ * archived `@modelcontextprotocol/server-github` npx package.
+ * Kept for explicit user configs; new defaults use the official
+ * `github/github-mcp-server` resolver instead.
  *
  * SECURITY: `token` is passed verbatim into the environment of a third-party
  * npx-executed npm package. Prefer a repo-scoped, minimally-privileged
@@ -329,6 +396,7 @@ export function resetGithubMCPWarningForTesting(): void {
  * typosquatted package code would grant broad account access. MCP servers are
  * disabled by default in CI — enable them only with trusted packages, and
  * consider sandboxing the npx subprocess (containers/namespaces).
+ * @deprecated Use the official `github/github-mcp-server` default resolver.
  * @param token - GitHub personal access token for authentication
  * @returns MCPServerConfig for the GitHub MCP server
  */
@@ -336,8 +404,9 @@ export const githubMCPServer = (token: string): MCPServerConfig => {
   if (!githubTokenWarningLogged) {
     githubTokenWarningLogged = true;
     new Logger('MCPManager').warn(
-      'Passing full GITHUB_TOKEN to third-party npx MCP server package — ' +
-        'prefer a repo-scoped, minimally-privileged token and keep MCP servers ' +
+      'Passing full GITHUB_TOKEN to deprecated archived npx package ' +
+        `${LEGACY_GITHUB_MCP_PACKAGE} — migrate to the official github/github-mcp-server. ` +
+        'Prefer a repo-scoped, minimally-privileged token and keep MCP servers ' +
         'disabled by default in CI.',
     );
   }
@@ -348,7 +417,7 @@ export const githubMCPServer = (token: string): MCPServerConfig => {
       'npx',
       '-y',
       '--quiet',
-      `@modelcontextprotocol/server-github@${MCP_PACKAGE_VERSIONS['@modelcontextprotocol/server-github']}`,
+      `${LEGACY_GITHUB_MCP_PACKAGE}@${MCP_PACKAGE_VERSIONS[LEGACY_GITHUB_MCP_PACKAGE]}`,
     ],
     environment: {
       GITHUB_TOKEN: token,
@@ -377,14 +446,15 @@ export function exampleRemoteServer(url = 'https://mcp.example.com/mcp'): MCPSer
 
 /**
  * Default MCP configuration for typical use.
- * Includes Context7 for docs.
+ * Includes Context7 for docs and the official GitHub MCP server (resolved
+ * lazily at connect time) when a GitHub token is available.
  * @param githubToken - GitHub personal access token (may be empty if not available)
  * @returns Array of default MCP server configurations
  */
 export function getDefaultMCPServers(githubToken: string): MCPServerConfig[] {
   const servers: MCPServerConfig[] = [context7Server()];
   if (githubToken) {
-    servers.push(githubMCPServer(githubToken));
+    servers.push(officialGithubMcpServer(githubToken));
   }
   return servers;
 }
@@ -394,8 +464,8 @@ export function getDefaultMCPServers(githubToken: string): MCPServerConfig[] {
  * (`mcp: { <name>: {...} }` map entry).
  *
  * Internal-only fields (`name`, `allowedTools`, `allowedEnv`, `timeoutMs`,
- * `remoteTransport`) are stripped: the remaining fields are client-side
- * connection policy, not CLI config. Optional `cwd` (local servers only) and
+ * `remoteTransport`, `managed`) are stripped: the remaining fields are
+ * client-side connection policy, not CLI config. Optional `cwd` (local servers only) and
  * `disabled` pass through when present so spawned servers start in the right
  * directory and respect disable toggles; absent/invalid values are omitted
  * (fail-open, output matches the prior shape).

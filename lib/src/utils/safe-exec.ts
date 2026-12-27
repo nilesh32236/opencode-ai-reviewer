@@ -915,6 +915,15 @@ function isBarePositionalArg(arg: string): boolean {
 }
 
 /**
+ * Options controlling {@link isAllowedMcpLocalCommand}.
+ * @since NEXT
+ */
+export interface IsAllowedMcpLocalCommandOptions {
+  /** Resolver-verified absolute executable paths allowed as launchers. */
+  trustedExecutables?: ReadonlySet<string>;
+}
+
+/**
  * Check whether a local MCP server command vector is safe to spawn.
  * Requires a non-empty argv whose launcher is a bare basename on the launcher
  * allowlist (no paths, no shell metacharacters). Remaining arguments must
@@ -936,18 +945,33 @@ function isBarePositionalArg(arg: string): boolean {
  * `OPENCODE_ALLOWED_LINTERS` only for single-purpose binaries (never shells
  * or toolchains). Filtered entries are skipped, never executed.
  * @param command - Configured `mcpServers[].command` vector.
+ * @param options - Optional trusted-executable override. When `trustedExecutables`
+ * contains the exact absolute launcher path (a resolver-verified built-in
+ * binary), that path is accepted; all other absolute/relative paths remain
+ * rejected.
  * @returns True when the vector may be spawned via `StdioClientTransport`.
  */
-export function isAllowedMcpLocalCommand(command: unknown): boolean {
+export function isAllowedMcpLocalCommand(
+  command: unknown,
+  options?: IsAllowedMcpLocalCommandOptions | ReadonlySet<string>,
+): boolean {
   if (!Array.isArray(command) || command.length === 0) return false;
   const launcher = command[0];
   if (typeof launcher !== 'string' || launcher.trim() === '' || launcher !== launcher.trim()) {
     return false;
   }
-  if (launcher.includes('..') || UNSAFE_COMMAND_CHARS.test(launcher)) return false;
-  if (path.isAbsolute(launcher)) return false;
-  if (path.basename(launcher) !== launcher) return false;
-  if (!ALLOWED_MCP_LOCAL_COMMANDS.has(launcher)) return false;
+  const trusted =
+    options && 'trustedExecutables' in options
+      ? options.trustedExecutables
+      : (options as ReadonlySet<string> | undefined);
+  const isTrustedAbsolute =
+    trusted !== undefined && path.isAbsolute(launcher) && trusted.has(launcher);
+  if (!isTrustedAbsolute) {
+    if (launcher.includes('..') || UNSAFE_COMMAND_CHARS.test(launcher)) return false;
+    if (path.isAbsolute(launcher)) return false;
+    if (path.basename(launcher) !== launcher) return false;
+    if (!ALLOWED_MCP_LOCAL_COMMANDS.has(launcher)) return false;
+  }
   const args = command.slice(1);
   // For package runners the positional package spec (a scoped npm name such
   // as `@upstash/context7-mcp@3.2.5`, which legitimately contains a `/`) is

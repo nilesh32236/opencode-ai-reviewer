@@ -3,18 +3,27 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
+  LEGACY_GITHUB_MCP_PACKAGE,
   MCP_PACKAGE_VERSIONS,
+  containsLegacyGithubMcpPackage,
   context7Server,
   findAllNpxPackageSpecs,
   findNpxPackageSpec,
+  getDefaultMCPServers,
   githubMCPServer,
   isAllowedMcpPackage,
   isExactVersionShape,
   isPackageRunnerCommand,
   parseNpxPackageSpec,
+  resetGithubMCPWarningForTesting,
+  resetLegacyGithubMcpWarningForTesting,
   resolveMcpStrictPins,
+  toV1ServerEntry,
+  toV2ServerEntry,
   verifyMcpTarball,
+  warnLegacyGithubMcpPackageOnce,
 } from '../../src/mcp/servers.js';
+import { MCPServerConfigSchema } from '../../src/types/schemas.js';
 import { computeSha256 } from '../../src/utils/checksum.js';
 
 const CONTEXT7_PACKAGE = '@upstash/context7-mcp';
@@ -54,6 +63,66 @@ describe('servers', () => {
   it('passes GITHUB_TOKEN via environment for the github server', () => {
     const config = githubMCPServer('super-secret-token');
     expect(config.environment?.GITHUB_TOKEN).toBe('super-secret-token');
+  });
+
+  it('uses the managed official GitHub server for defaults, not the archived package', () => {
+    const servers = getDefaultMCPServers('default-token');
+    const github = servers.find((s) => s.name === 'github');
+    expect(github).toEqual({
+      name: 'github',
+      type: 'local',
+      managed: 'official-github',
+      environment: { GITHUB_TOKEN: 'default-token' },
+    });
+    expect(JSON.stringify(github)).not.toContain(LEGACY_GITHUB_MCP_PACKAGE);
+    expect(
+      servers.some((s) => (s.command ?? []).some((arg) => arg.includes(LEGACY_GITHUB_MCP_PACKAGE))),
+    ).toBe(false);
+  });
+
+  it('omits the GitHub server from defaults without a token', () => {
+    expect(getDefaultMCPServers('').map((s) => s.name)).toEqual(['context7']);
+  });
+
+  it('strips managed markers from user config and wire serializers', () => {
+    const parsed = MCPServerConfigSchema.parse({
+      name: 'spoofed',
+      type: 'local',
+      command: ['npx', '-y', `${CONTEXT7_PACKAGE}@3.2.5`],
+      managed: 'official-github',
+    });
+    expect(parsed).not.toHaveProperty('managed');
+
+    const config = getDefaultMCPServers('token').find((s) => s.name === 'github');
+    expect(config).toBeDefined();
+    expect(toV1ServerEntry(config as NonNullable<typeof config>)).not.toHaveProperty('managed');
+    expect(toV2ServerEntry(config as NonNullable<typeof config>)).not.toHaveProperty('managed');
+  });
+});
+
+describe('legacy GitHub MCP package deprecation', () => {
+  it('detects explicit legacy package commands', () => {
+    expect(
+      containsLegacyGithubMcpPackage(['npx', '-y', `${LEGACY_GITHUB_MCP_PACKAGE}@2025.4.8`]),
+    ).toBe(true);
+    expect(containsLegacyGithubMcpPackage(['npx', '-y', `${CONTEXT7_PACKAGE}@3.2.5`])).toBe(false);
+  });
+
+  it('warns once when explicitly configured', () => {
+    resetLegacyGithubMcpWarningForTesting();
+    const { messages, logger } = stubLogger();
+    warnLegacyGithubMcpPackageOnce(logger);
+    warnLegacyGithubMcpPackageOnce(logger);
+    expect(messages).toHaveLength(1);
+    expect(messages[0]).toContain('deprecated/archived');
+    expect(messages[0]).toContain(LEGACY_GITHUB_MCP_PACKAGE);
+  });
+
+  it('keeps the deprecated builder working for explicit legacy configs', () => {
+    resetGithubMCPWarningForTesting();
+    const config = githubMCPServer('token');
+    expect(config.command?.[3]).toContain(LEGACY_GITHUB_MCP_PACKAGE);
+    expect(config.environment?.GITHUB_TOKEN).toBe('token');
   });
 });
 

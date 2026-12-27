@@ -170,23 +170,45 @@ export { MCPManager } from './mcp/client.js';
 export {
   context7Server,
   githubMCPServer,
+  officialGithubMcpServer,
   getDefaultMCPServers,
+  LEGACY_GITHUB_MCP_PACKAGE,
   MCP_PACKAGE_VERSIONS,
   PACKAGE_RUNNER_LAUNCHERS,
+  containsLegacyGithubMcpPackage,
   findAllNpxPackageSpecs,
   findNpxPackageSpec,
   isAllowedMcpPackage,
   isExactVersionShape,
   isPackageRunnerCommand,
   parseNpxPackageSpec,
+  resetGithubMCPWarningForTesting,
+  resetLegacyGithubMcpWarningForTesting,
   resolveMcpStrictPins,
   verifyMcpTarball,
+  warnLegacyGithubMcpPackageOnce,
   toV1ServerEntry,
   toV1ServersMap,
   toV2ServerEntry,
   toV2ServersMap,
 } from './mcp/servers.js';
 export type { WarnLogger } from './mcp/servers.js';
+export {
+  OFFICIAL_GITHUB_MCP_ASSETS,
+  OFFICIAL_GITHUB_MCP_REMOTE_ENDPOINT,
+  OFFICIAL_GITHUB_MCP_REMOTE_URL_ENV,
+  OFFICIAL_GITHUB_MCP_TAG,
+  OFFICIAL_GITHUB_MCP_TOOL_NAME,
+  OFFICIAL_GITHUB_MCP_VERSION,
+  officialGithubMcpAssetUrl,
+  resolveOfficialGithubMcpRemoteUrl,
+  resolveOfficialGithubMcpServer,
+} from './mcp/official-github.js';
+export type {
+  OfficialGithubMcpAsset,
+  OfficialGithubMcpLogger,
+  ResolveOfficialGithubMcpOptions,
+} from './mcp/official-github.js';
 export {
   buildReviewPrompt,
   buildFixPrompt,
@@ -346,6 +368,7 @@ export {
 export type {
   FixSafetyVerdict,
   FixApprovalAuthor,
+  IsAllowedMcpLocalCommandOptions,
   StructuredApprovalComment,
 } from './utils/safe-exec.js';
 export { sanitizePromptInput } from './utils/prompt-sanitizer.js';

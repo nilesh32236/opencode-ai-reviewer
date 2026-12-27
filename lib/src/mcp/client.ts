@@ -31,11 +31,14 @@ import {
 } from '../utils/safe-exec.js';
 import { estimateTokens } from '../utils/token-estimate.js';
 import { rankContextEntries } from './context-ranker.js';
+import { resolveOfficialGithubMcpServer } from './official-github.js';
 import {
+  containsLegacyGithubMcpPackage,
   findAllNpxPackageSpecs,
   isAllowedMcpPackage,
   isPackageRunnerCommand,
   resolveMcpStrictPins,
+  warnLegacyGithubMcpPackageOnce,
 } from './servers.js';
 
 /**
@@ -602,13 +605,65 @@ export class MCPManager {
     core.startGroup(`MCP: Connecting to ${this.servers.length} server(s)`);
 
     const results = await Promise.allSettled(
-      this.servers.map(async (server) => {
+      this.servers.map(async (configuredServer) => {
+        let server = configuredServer;
+        let trustedExecutables: ReadonlySet<string> | undefined;
+        if (
+          server.type === 'local' &&
+          server.command &&
+          containsLegacyGithubMcpPackage(server.command)
+        ) {
+          warnLegacyGithubMcpPackageOnce(this.logger);
+        }
+        if (server.managed === 'official-github') {
+          const token =
+            server.environment?.GITHUB_TOKEN ??
+            server.environment?.GITHUB_PERSONAL_ACCESS_TOKEN ??
+            '';
+          let resolved: MCPServerConfig | null = null;
+          try {
+            resolved = await resolveOfficialGithubMcpServer(token, this.logger, { signal });
+          } catch (err) {
+            this.logger.warn(
+              `MCP server "${server.name}": official GitHub MCP server resolution failed`,
+              err,
+            );
+          }
+          if (!resolved) {
+            this.logger.warn(
+              `Skipping MCP server "${server.name}": official GitHub MCP server unavailable`,
+            );
+            return Promise.resolve();
+          }
+          server = {
+            ...resolved,
+            name: server.name,
+            ...(server.timeoutMs !== undefined ? { timeoutMs: server.timeoutMs } : {}),
+            ...(server.allowedTools !== undefined ? { allowedTools: server.allowedTools } : {}),
+            ...(server.toolsCacheTtlMs !== undefined
+              ? { toolsCacheTtlMs: server.toolsCacheTtlMs }
+              : {}),
+            ...(server.allowedEnv !== undefined ? { allowedEnv: server.allowedEnv } : {}),
+            ...(server.remoteTransport !== undefined
+              ? { remoteTransport: server.remoteTransport }
+              : {}),
+            ...(server.disabled !== undefined ? { disabled: server.disabled } : {}),
+          };
+          if (resolved.type === 'local' && resolved.command?.[0]) {
+            trustedExecutables = new Set([resolved.command[0]]);
+          }
+        }
         // SECURITY: `mcpServers` entries may come from PR-editable repo-file
         // config (untrusted). Local commands are constrained to a launcher
         // allowlist (no shells/paths) and remote URLs must pass the SSRF
         // policy; anything else is skipped without connecting.
         if (server.type === 'local' && server.command) {
-          if (!isAllowedMcpLocalCommand(server.command)) {
+          if (
+            !isAllowedMcpLocalCommand(
+              server.command,
+              trustedExecutables ? { trustedExecutables } : undefined,
+            )
+          ) {
             this.logger.warn(
               `Skipping MCP server "${server.name}": local command launcher is not on the allowed list`,
             );
