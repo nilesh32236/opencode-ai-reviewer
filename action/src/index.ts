@@ -165,6 +165,7 @@ async function run(): Promise<void> {
       process.env.INPUT_RESUME_ON_NETWORK_ERROR = inputs.resumeOnNetworkError ? 'true' : 'false';
       await setupOpenCode(inputs.opencodeVersion, token, undefined, {
         requireChecksum: inputs.requireOpencodeChecksum,
+        cacheOpencodeCli: inputs.cacheOpencodeCli,
       });
       await setupWorkspaceDependencies(process.cwd());
     }

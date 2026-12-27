@@ -2,6 +2,7 @@ import * as cp from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { restoreCache, saveCache } from '@actions/cache';
 import * as core from '@actions/core';
 import * as io from '@actions/io';
 import * as tc from '@actions/tool-cache';
@@ -1139,6 +1140,9 @@ function classifyDownloadError(error: unknown, version: string, downloadUrl: str
   );
 }
 
+/** Sidecar filename binding a cached tool dir to its verified archive digest. */
+const OPENCODE_CACHE_DIGEST_FILE = '.cache-archive-digest';
+
 /**
  * Options for {@link setupOpenCode}.
  * @since NEXT
@@ -1156,6 +1160,15 @@ export interface SetupOpenCodeOptions {
    * accepted (see {@link setupOpenCode}).
    */
   requireChecksum?: boolean;
+  /**
+   * Persist the verified OpenCode CLI tool-cache directory across workflow
+   * runs with `@actions/cache` (default: true). Only active on GitHub Actions
+   * when the cache service env vars are present; any cache failure falls back
+   * to the existing download path. Maps to the `cache_opencode_cli` action
+   * input (surfaced as the `INPUT_CACHE_OPENCODE_CLI` env var).
+   * @since NEXT
+   */
+  cacheOpencodeCli?: boolean;
   /**
    * Optional caller-owned cancellation signal for safe setup boundaries and
    * cancellable network operations.
@@ -1629,10 +1642,72 @@ export async function setupOpenCode(
   const platform = os.platform();
   const extension = opencodeArchiveExtension(platform);
   const assetName = `opencode-${arch}.${extension}`;
+  const binName = platform === 'win32' ? 'opencode.exe' : 'opencode';
 
-  const cachedToolDir = tc.find('opencode', semver);
+  const cacheEnabled = resolveCacheOpencodeCli(options) && isActionsCacheAvailable();
+  let cacheKey: string | null = null;
+  let cacheExpectedDigest: string | null = null;
+  let restoredCacheDir: string | null = null;
+  let skipToolCacheLookup = false;
+  if (cacheEnabled) {
+    const expectedDigest = resolveOpenCodeExpectedDigest(
+      release.tag_name || version,
+      releaseAssets,
+      assetName,
+      arch,
+    );
+    cacheExpectedDigest = expectedDigest;
+    cacheKey = buildOpenCodeCacheKey(semver, arch, platform, expectedDigest);
+    const targetDir = getOpenCodeToolCacheDir(semver);
+    const restoredKey = await tryRestoreOpenCodeCache(cacheKey, targetDir, options.signal);
+    if (restoredKey) {
+      const verified = await verifyRestoredOpenCodeCache(
+        targetDir,
+        binName,
+        requireChecksum,
+        expectedDigest,
+        options.signal,
+      );
+      if (verified) {
+        restoredCacheDir = targetDir;
+        core.info(`Restored OpenCode ${semver} from workflow cache key: ${restoredKey}`);
+      } else {
+        skipToolCacheLookup = true;
+        discardRestoredOpenCodeCache(targetDir);
+        core.debug(
+          `Ignoring unverifiable OpenCode CLI cache entry for key ${cacheKey}; falling back to download`,
+        );
+      }
+    }
+  }
+
+  if (restoredCacheDir) {
+    const restoredBinPath = path.join(restoredCacheDir, binName);
+    if (platform !== 'win32') {
+      try {
+        fs.chmodSync(restoredBinPath, 0o755);
+      } catch {
+        /* ok: non-fatal on platforms where chmod is unsupported */
+      }
+    }
+    core.addPath(restoredCacheDir);
+    opencodePath = restoredBinPath;
+    const health = await awaitWithSetupAbort(
+      checkHealth({
+        binPath: restoredBinPath,
+        minimumVersion,
+        upgradeHint: `The cached binary for requested tag ${version} is below the minimum. Set opencode_version to a tag >= ${minimumVersion} and re-run, or install the CLI via: npm install -g opencode-ai`,
+      }),
+      options.signal,
+    );
+    if (!health.compatible) {
+      throw new Error(health.message);
+    }
+    return restoredBinPath;
+  }
+
+  const cachedToolDir = skipToolCacheLookup ? '' : tc.find('opencode', semver);
   if (cachedToolDir) {
-    const binName = platform === 'win32' ? 'opencode.exe' : 'opencode';
     const cachedBinPath = path.join(cachedToolDir, binName);
     const checksumFile = path.join(cachedToolDir, '.checksum');
     if (fs.existsSync(cachedBinPath) && fs.existsSync(checksumFile)) {
@@ -1734,7 +1809,6 @@ export async function setupOpenCode(
     throw new Error(message);
   }
 
-  const binName = platform === 'win32' ? 'opencode.exe' : 'opencode';
   const binPath = path.join(cachedPath, binName);
   throwIfSetupAborted(options.signal);
 
@@ -1760,8 +1834,231 @@ export async function setupOpenCode(
   if (!health.compatible) {
     throw new Error(health.message);
   }
+  if (cacheEnabled && cacheKey) {
+    if (cacheExpectedDigest) {
+      try {
+        fs.writeFileSync(
+          path.join(cachedPath, OPENCODE_CACHE_DIGEST_FILE),
+          `${cacheExpectedDigest}\n`,
+          'utf-8',
+        );
+      } catch {
+        /* ok: fail-open — cache entry is still keyed by the expected digest */
+      }
+    }
+    await trySaveOpenCodeCache(cacheKey, cachedPath);
+  }
   core.info(`OpenCode installed: ${health.version?.raw ?? binPath}`);
   return binPath;
+}
+
+/**
+ * Resolve whether the cross-run OpenCode CLI cache is enabled. An explicit
+ * option wins; otherwise the `INPUT_CACHE_OPENCODE_CLI` env var (set by the
+ * `cache_opencode_cli` action input) applies. Enabled by default; only an
+ * explicit `false` opt-out disables it.
+ * @param options - Optional setup options.
+ * @returns True when cache restore/save is allowed.
+ * @since NEXT
+ */
+export function resolveCacheOpencodeCli(options?: SetupOpenCodeOptions): boolean {
+  if (options?.cacheOpencodeCli !== undefined) return options.cacheOpencodeCli;
+  const env = process.env.INPUT_CACHE_OPENCODE_CLI?.trim().toLowerCase();
+  return env !== 'false';
+}
+
+/**
+ * Whether the GitHub Actions cache service is available in this process.
+ * Requires a GitHub Actions runtime and a cache service URL env var so local
+ * CLI/App runs never attempt cache calls (fail-open).
+ * @returns True when the cache service env vars are present.
+ * @since NEXT
+ */
+export function isActionsCacheAvailable(): boolean {
+  return (
+    process.env.GITHUB_ACTIONS === 'true' &&
+    Boolean(process.env.ACTIONS_CACHE_URL || process.env.ACTIONS_RESULTS_URL)
+  );
+}
+
+/**
+ * Build the deterministic Actions cache key for an OpenCode CLI build. Binds
+ * the key to the release version, OS platform, architecture, and an
+ * independent expected digest when available so a warm hit only matches the
+ * exact verified artifact.
+ * @param semver - Release version without a leading `v`.
+ * @param arch - Architecture identifier from `detectArch()`.
+ * @param platform - Node platform identifier.
+ * @param expectedDigest - Pinned or release digest for the archive, if known.
+ * @returns The cache key (never contains a comma, under 512 chars).
+ * @since NEXT
+ */
+export function buildOpenCodeCacheKey(
+  semver: string,
+  arch: string,
+  platform: NodeJS.Platform,
+  expectedDigest?: string | null,
+): string {
+  const base = `opencode-cli-${platform}-${arch}-${semver}`;
+  return expectedDigest ? `${base}-${expectedDigest}` : base;
+}
+
+/**
+ * Locate the runner tool-cache directory for an OpenCode CLI version. Mirrors
+ * `@actions/tool-cache`'s layout (`<tool>/<version>/<os.arch()>`) so a restored
+ * workflow cache lands where `tc.find()` looks.
+ * @param semver - Release version without a leading `v`.
+ * @returns The absolute tool-cache directory path.
+ */
+function getOpenCodeToolCacheDir(semver: string): string {
+  const root = process.env.RUNNER_TOOL_CACHE || path.join(os.tmpdir(), 'opencode-tool-cache');
+  return path.join(root, 'opencode', semver, os.arch());
+}
+
+/**
+ * Resolve the independent expected digest for an OpenCode release asset from
+ * repository-pinned checksums (preferred) or the GitHub release asset digest.
+ * @param version - Release tag or semver.
+ * @param assets - Release assets from the GitHub API.
+ * @param assetName - Exact archive asset name.
+ * @param arch - Architecture identifier.
+ * @returns Lowercase hex digest, or null when neither source has one.
+ */
+function resolveOpenCodeExpectedDigest(
+  version: string,
+  assets: ReleaseAsset[],
+  assetName: string,
+  arch: string,
+): string | null {
+  try {
+    return getKnownChecksum(version, arch) ?? findDigestFromAssets(assets, assetName);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Restore the OpenCode CLI tool-cache directory from the Actions cache.
+ * Fail-open: any error or non-exact key hit is treated as a cache miss.
+ * @param key - Exact cache key to restore.
+ * @param targetDir - Directory the cache entry extracts into.
+ * @param signal - Optional cancellation signal.
+ * @returns The restored key on an exact hit, else null.
+ */
+async function tryRestoreOpenCodeCache(
+  key: string,
+  targetDir: string,
+  signal?: AbortSignal,
+): Promise<string | null> {
+  try {
+    throwIfSetupAborted(signal);
+    const hit = await restoreCache([targetDir], key);
+    throwIfSetupAborted(signal);
+    if (!hit) {
+      core.debug(`OpenCode CLI cache miss for key ${key}`);
+      return null;
+    }
+    if (hit !== key) {
+      core.debug(`Ignoring non-exact OpenCode CLI cache hit ${hit} for key ${key}`);
+      return null;
+    }
+    return hit;
+  } catch (err) {
+    core.debug(
+      `OpenCode CLI cache restore failed: ${err instanceof Error ? err.message : String(err)}`,
+    );
+    return null;
+  }
+}
+
+/**
+ * Verify a restored OpenCode CLI tool-cache directory. Requires the binary and
+ * its `.checksum` file with a matching sha256; under strict `requireChecksum`,
+ * the saved `.checksum` alone is not enough — an independent expected digest
+ * (pinned checksum or release digest) must also match. Never throws.
+ * @param cachedDir - Restored tool-cache directory.
+ * @param binName - Binary file name inside the directory.
+ * @param requireChecksum - Whether strict independent verification is on.
+ * @param expectedDigest - Independent expected digest, or null when unavailable.
+ * @param signal - Optional cancellation signal.
+ * @returns True when the restored entry is verified, else false.
+ */
+async function verifyRestoredOpenCodeCache(
+  cachedDir: string,
+  binName: string,
+  requireChecksum: boolean,
+  expectedDigest: string | null,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  try {
+    const binPath = path.join(cachedDir, binName);
+    const checksumFile = path.join(cachedDir, '.checksum');
+    if (!fs.existsSync(binPath) || !fs.existsSync(checksumFile)) return false;
+    const storedChecksum = fs.readFileSync(checksumFile, 'utf-8').trim().toLowerCase();
+    if (!storedChecksum) return false;
+    const actualChecksum = (await awaitWithSetupAbort(computeSha256(binPath), signal))
+      .trim()
+      .toLowerCase();
+    if (actualChecksum !== storedChecksum) return false;
+    if (requireChecksum) {
+      const expected = expectedDigest?.trim().toLowerCase();
+      if (!expected) return false;
+      // The release digest/pinned checksum identifies the archive, not the
+      // extracted binary, so compare against the digest recorded at save time
+      // when present; otherwise require the binary hash itself to match the
+      // independent expected value (fail-closed for hand-populated entries).
+      const recordedDigestFile = path.join(cachedDir, OPENCODE_CACHE_DIGEST_FILE);
+      let recordedDigest: string | null = null;
+      try {
+        if (fs.existsSync(recordedDigestFile)) {
+          recordedDigest = fs.readFileSync(recordedDigestFile, 'utf-8').trim().toLowerCase();
+        }
+      } catch {
+        /* ok: treat unreadable binding metadata as absent and compare hashes */
+      }
+      if (recordedDigest !== null) {
+        if (!recordedDigest || recordedDigest !== expected) return false;
+      } else if (actualChecksum !== expected) {
+        return false;
+      }
+    }
+    return true;
+  } catch (err) {
+    core.debug(
+      `OpenCode CLI cache verification failed: ${err instanceof Error ? err.message : String(err)}`,
+    );
+    return false;
+  }
+}
+
+/**
+ * Remove a discarded restored cache directory so `tc.find()` cannot pick it up.
+ * @param targetDir - Restored tool-cache directory to remove.
+ */
+function discardRestoredOpenCodeCache(targetDir: string): void {
+  try {
+    fs.rmSync(targetDir, { recursive: true, force: true });
+    fs.rmSync(`${targetDir}.complete`, { force: true });
+  } catch {
+    /* ok: fail-open — tool-cache lookup can still fall through to download */
+  }
+}
+
+/**
+ * Save the verified OpenCode CLI tool-cache directory to the Actions cache.
+ * Fail-open: any save error is logged at debug level and swallowed.
+ * @param key - Deterministic cache key.
+ * @param cachedPath - Verified tool-cache directory path.
+ */
+async function trySaveOpenCodeCache(key: string, cachedPath: string): Promise<void> {
+  try {
+    await saveCache([cachedPath], key);
+    core.info(`Saved OpenCode CLI to cache key: ${key}`);
+  } catch (err) {
+    core.debug(
+      `OpenCode CLI cache save failed: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
 }
 
 async function verifyDownloadedArchive(

@@ -286,6 +286,8 @@ export interface ActionInputs {
   auditVariant?: string;
   /** Fail closed when the downloaded OpenCode CLI cannot be checksum-verified. */
   requireOpencodeChecksum: boolean;
+  /** Persist the verified OpenCode CLI tool-cache directory across runs via @actions/cache (default: true). */
+  cacheOpencodeCli: boolean;
   /** Resume a failed network_error run via `opencode run --session <id>` (default: false). */
   resumeOnNetworkError: boolean;
   /** In setup mode, probe every configured model instead of only the review model. */
@@ -506,6 +508,25 @@ export function parseInputs(configLlm?: LLMConfig): ActionInputs {
       'require_opencode_checksum is disabled: the action will download and execute the OpenCode CLI without integrity verification. A tampered binary would run with the workflow token in scope — pin opencode_version to a release that publishes a checksum asset and re-enable verification.',
     );
   }
+
+  // Cross-run CLI cache (default true, fail-open): only active on GitHub
+  // Actions with cache service env vars present. Permissive parse mirrors the
+  // fail-closed gate so a typo cannot silently disable caching; only an
+  // explicit 'false' opts out.
+  const cacheOpencodeCli = (() => {
+    try {
+      return core.getBooleanInput('cache_opencode_cli');
+    } catch {
+      const raw = core.getInput('cache_opencode_cli').trim();
+      if (raw.toLowerCase() === 'false') return false;
+      if (raw !== '') {
+        core.warning(
+          `Ignoring invalid cache_opencode_cli "${raw}". Must be "true" or "false"; falling back to "true" (CLI cache enabled).`,
+        );
+      }
+      return true;
+    }
+  })();
 
   // Opt-in resumable retry on transient network failures (default false for
   // backward compat). Mirrors the require_opencode_checksum permissive parse
@@ -888,6 +909,7 @@ export function parseInputs(configLlm?: LLMConfig): ActionInputs {
     fixVariant,
     auditVariant,
     requireOpencodeChecksum,
+    cacheOpencodeCli,
     resumeOnNetworkError,
     probeAllModels: core.getInput('probe_all_models') === 'true',
     timeoutMinutes: parseTimeoutMinutes(core.getInput('timeout_minutes')),

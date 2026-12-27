@@ -196,6 +196,8 @@ export interface ActionInputs {
     auditVariant?: string;
     /** Fail closed when the downloaded OpenCode CLI cannot be checksum-verified. */
     requireOpencodeChecksum: boolean;
+    /** Persist the verified OpenCode CLI tool-cache directory across runs via @actions/cache (default: true). */
+    cacheOpencodeCli: boolean;
     /** Resume a failed network_error run via `opencode run --session <id>` (default: false). */
     resumeOnNetworkError: boolean;
     /** In setup mode, probe every configured model instead of only the review model. */
