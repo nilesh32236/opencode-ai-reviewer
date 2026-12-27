@@ -17,7 +17,13 @@ import type {
 } from './types/index.js';
 import { looksLikeCode } from './utils/code-heuristic.js';
 import { type SpilloverSummary, applyNoiseBudget } from './utils/filter-findings.js';
-import { buildFixPayload, formatFixPayloadMarkdown } from './utils/fix-payload.js';
+import {
+  type SuggestionAnchorContext,
+  buildFixPayload,
+  formatFixPayloadMarkdown,
+  normalizeSuggestedChange,
+  validateSuggestionAgainstAnchor,
+} from './utils/fix-payload.js';
 import { sanitizeMarkdown } from './utils/markdown.js';
 import {
   formatConfidenceLabel,
@@ -548,6 +554,12 @@ export interface InlineCommentBuildOptions {
   maxVisibleFindings?: number;
   /** Alias for `maxVisibleFindings`; `maxVisibleFindings` wins when both set. */
   noiseBudget?: number;
+  /**
+   * Optional diff/anchor context used to validate one-click suggestion blocks
+   * before rendering them inline. Absent preserves legacy behavior.
+   * @since NEXT
+   */
+  suggestionAnchorContext?: SuggestionAnchorContext;
 }
 
 /** Result of building inline comments under a noise budget. */
@@ -566,14 +578,16 @@ export interface InlineCommentBuildResult {
  * @param suppressLowConfidence - Boolean flag or options object with build settings.
  * @param emitFixPayload - Opt-in to appending a Fix-with-AI payload.
  * @param maxVisibleFindings - Display noise budget capping visible inline comments.
+ * @param suggestionAnchorContext - Optional diff/anchor validation context.
  * @returns Normalized suppress/emit/budget settings for the builders.
  */
 function normalizeInlineBuildArgs(
   suppressLowConfidence?: boolean | InlineCommentBuildOptions,
   emitFixPayload?: boolean,
   maxVisibleFindings?: number,
+  suggestionAnchorContext?: SuggestionAnchorContext,
 ): Required<Pick<InlineCommentBuildOptions, 'suppressLowConfidence' | 'emitFixPayload'>> &
-  Pick<InlineCommentBuildOptions, 'maxVisibleFindings'> {
+  Pick<InlineCommentBuildOptions, 'maxVisibleFindings' | 'suggestionAnchorContext'> {
   if (typeof suppressLowConfidence === 'object' && suppressLowConfidence !== null) {
     return {
       suppressLowConfidence: suppressLowConfidence.suppressLowConfidence ?? false,
@@ -582,12 +596,15 @@ function normalizeInlineBuildArgs(
         suppressLowConfidence.maxVisibleFindings ??
         suppressLowConfidence.noiseBudget ??
         maxVisibleFindings,
+      suggestionAnchorContext:
+        suppressLowConfidence.suggestionAnchorContext ?? suggestionAnchorContext,
     };
   }
   return {
     suppressLowConfidence: suppressLowConfidence ?? false,
     emitFixPayload: emitFixPayload ?? false,
     maxVisibleFindings,
+    suggestionAnchorContext,
   };
 }
 
@@ -595,15 +612,41 @@ function normalizeInlineBuildArgs(
  * Build the markdown body for a single inline finding.
  * @param issue - Eligible inline issue to render.
  * @param emitFix - Whether to append a Fix-with-AI payload.
+ * @param suggestionAnchorContext - Optional diff/anchor validation context.
  * @returns The rendered comment body.
  */
-function buildInlineCommentBody(issue: ReviewIssue, emitFix: boolean): string {
+function buildInlineCommentBody(
+  issue: ReviewIssue,
+  emitFix: boolean,
+  suggestionAnchorContext?: SuggestionAnchorContext,
+): string {
   let body = `${getSeverityBadge(issue.severity)} **[${getSeverityPriority(issue.severity)}] ${issue.severity.toUpperCase()}**: ${sanitizeMarkdown(issue.message)}${formatConfidenceLabel(issue.confidence)}${formatReachabilityLabel(issue)}`;
+  let renderedSuggestion = false;
+  let downgraded = false;
+
+  const appendCodeSuggestion = (raw: string): void => {
+    if (!suggestionAnchorContext) {
+      body += `\n\n\`\`\`suggestion\n${raw.trim()}\n\`\`\``;
+      renderedSuggestion = true;
+      return;
+    }
+    const validation = validateSuggestionAgainstAnchor(issue, raw, suggestionAnchorContext);
+    const safe = normalizeSuggestedChange(raw);
+    if (validation.valid) {
+      body += `\n\n\`\`\`suggestion\n${safe}\n\`\`\``;
+    } else {
+      const reason = validation.reason ?? 'suggestion could not be verified against the diff hunks';
+      body += `\n\n\`\`\`\n${safe}\n\`\`\`\n\n> ℹ️ Not one-click applicable: ${sanitizeMarkdown(reason)}`;
+      downgraded = true;
+    }
+    renderedSuggestion = true;
+  };
+
   if (issue.suggestion) {
     body += `\n\n> 💡 **How to fix:** ${sanitizeMarkdown(issue.suggestion)}`;
   }
   if (issue.suggestionCode) {
-    body += `\n\n\`\`\`suggestion\n${issue.suggestionCode.trim()}\n\`\`\``;
+    appendCodeSuggestion(issue.suggestionCode);
   } else if (issue.suggestion) {
     const suggestion = issue.suggestion.trim();
     if (suggestion.includes('\n')) {
@@ -634,21 +677,27 @@ function buildInlineCommentBody(issue: ReviewIssue, emitFix: boolean): string {
         body += `\n\n\`\`\`diff\n${diffSuggestion}\n\`\`\``;
       } else if (looksLikeCode(suggestion)) {
         // Multi-line code replacement — wrap as suggestion block
-        body += `\n\n\`\`\`suggestion\n${suggestion}\n\`\`\``;
+        appendCodeSuggestion(issue.suggestion);
       }
     } else if (looksLikeCode(suggestion)) {
       // Single-line code suggestion — use native GitHub suggestion block
-      body += `\n\n\`\`\`suggestion\n${suggestion}\n\`\`\``;
+      appendCodeSuggestion(issue.suggestion);
     }
   }
 
-  if (emitFix === true) {
+  if (emitFix === true || downgraded) {
     try {
-      const payload = buildFixPayload(issue);
-      // Legacy body above may already render a ```suggestion block; skip the
-      // payload suggestion in that case and keep only the Fix-with-AI prompt.
-      if (body.includes('```suggestion')) payload.suggestedChange = undefined;
-      const rendered = formatFixPayloadMarkdown(payload);
+      const payload = buildFixPayload(issue, suggestionAnchorContext);
+      // Legacy body above may already render a suggestion/plain code block;
+      // skip the payload code in that case and keep only the Fix-with-AI prompt.
+      if (renderedSuggestion || body.includes('```suggestion')) {
+        payload.suggestedChange = undefined;
+      }
+      const rendered = formatFixPayloadMarkdown(
+        payload,
+        suggestionAnchorContext ? `${issue.file}:${issue.line}` : undefined,
+        suggestionAnchorContext,
+      );
       if (rendered) body += `\n\n${rendered}`;
     } catch {
       // Fail-open: keep the plain comment when payload rendering fails.
@@ -675,6 +724,8 @@ function buildInlineCommentBody(issue: ReviewIssue, emitFix: boolean): string {
  * (highest severity first); the hidden tail is dropped here and should be surfaced
  * as spillover by the caller (see {@link buildInlineCommentsWithSpillover}).
  * Undefined = unlimited (legacy behavior).
+ * @param suggestionAnchorContext - Optional diff/anchor validation context for
+ * one-click suggestion blocks. Absent preserves legacy behavior.
  * @returns An array of inline comment objects.
  */
 export function buildInlineComments(
@@ -683,6 +734,7 @@ export function buildInlineComments(
   suppressLowConfidence?: boolean | InlineCommentBuildOptions,
   emitFixPayload?: boolean,
   maxVisibleFindings?: number,
+  suggestionAnchorContext?: SuggestionAnchorContext,
 ): InlineComment[] {
   return buildInlineCommentsWithSpillover(
     result,
@@ -690,6 +742,7 @@ export function buildInlineComments(
     suppressLowConfidence,
     emitFixPayload,
     maxVisibleFindings,
+    suggestionAnchorContext,
   ).comments;
 }
 
@@ -704,6 +757,8 @@ export function buildInlineComments(
  * @param suppressLowConfidence - Boolean or options object (see {@link buildInlineComments}).
  * @param emitFixPayload - Opt-in to appending a Fix-with-AI payload.
  * @param maxVisibleFindings - Optional severity-ordered cap (unlimited when unset).
+ * @param suggestionAnchorContext - Optional diff/anchor validation context for
+ * one-click suggestion blocks. Absent preserves legacy behavior.
  * @returns Built comments plus any budget-suppressed issues and spillover summary.
  */
 export function buildInlineCommentsWithSpillover(
@@ -712,11 +767,13 @@ export function buildInlineCommentsWithSpillover(
   suppressLowConfidence?: boolean | InlineCommentBuildOptions,
   emitFixPayload?: boolean,
   maxVisibleFindings?: number,
+  suggestionAnchorContext?: SuggestionAnchorContext,
 ): InlineCommentBuildResult {
   const normalized = normalizeInlineBuildArgs(
     suppressLowConfidence,
     emitFixPayload,
     maxVisibleFindings,
+    suggestionAnchorContext,
   );
   const suppress = normalized.suppressLowConfidence;
   const emitFix = normalized.emitFixPayload;
@@ -743,7 +800,7 @@ export function buildInlineCommentsWithSpillover(
       path: issue.file.replace(/^\//, ''),
       line: issue.line,
       side: 'RIGHT' as const,
-      body: buildInlineCommentBody(issue, emitFix),
+      body: buildInlineCommentBody(issue, emitFix, normalized.suggestionAnchorContext),
     });
   }
 

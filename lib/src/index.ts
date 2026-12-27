@@ -91,6 +91,7 @@ export { GitHubHelper } from './utils/github.js';
 export {
   buildChecksSummaryOutput,
   normalizeVerdictMode,
+  parseDiffHunkLineTexts,
   resolveReviewEvent,
   validateInlinePositionsAgainstHunks,
 } from './utils/github.js';
@@ -451,8 +452,14 @@ export {
   fixPayloadNeedsApproval,
   formatFixPayloadMarkdown,
   isCodeLikeSuggestion,
+  normalizeSuggestedChange,
+  validateSuggestionAgainstAnchor,
 } from './utils/fix-payload.js';
-export type { FixPayload } from './utils/fix-payload.js';
+export type {
+  FixPayload,
+  SuggestionAnchorContext,
+  SuggestionValidationResult,
+} from './utils/fix-payload.js';
 export {
   buildFunctionScoreOptions,
   buildFunctionScoreTable,

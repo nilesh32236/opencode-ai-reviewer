@@ -14,7 +14,14 @@ import {
   formatSpilloverLine,
   mergeSpilloverSummaries,
 } from './filter-findings.js';
-import { buildFixPayload, formatFixPayloadMarkdown } from './fix-payload.js';
+import {
+  type SuggestionAnchorContext,
+  buildFixPayload,
+  buildFixWithAiPrompt,
+  formatFixPayloadMarkdown,
+  normalizeSuggestedChange,
+  validateSuggestionAgainstAnchor,
+} from './fix-payload.js';
 import {
   type FunctionScore,
   type FunctionScoreInput,
@@ -86,6 +93,12 @@ export interface ReviewBodyOptions {
    * @since NEXT
    */
   emitFixPayload?: boolean;
+  /**
+   * Optional diff/anchor context used to validate one-click suggestion blocks
+   * before rendering them in findings. Absent preserves legacy behavior.
+   * @since NEXT
+   */
+  suggestionAnchorContext?: SuggestionAnchorContext;
   /**
    * Opt-in to persistent inline update-in-place: findings whose fingerprint
    * already matches a previously posted bot thread (see
@@ -837,6 +850,10 @@ export function buildReviewBody(result: ReviewResult, options?: ReviewBodyOption
       if (i.suggestion) {
         lines.push(`  > 💡 **How to fix:** ${sanitizeMarkdown(i.suggestion)}`);
       }
+      const anchorContext = options?.suggestionAnchorContext;
+      let renderedRawSuggestion = false;
+      let rawDowngraded = false;
+      let promptRendered = false;
       if (i.suggestionCode) {
         // Unique summary landmark per finding so screen-reader users can
         // distinguish N identical disclosures; anchor reuses the already
@@ -844,10 +861,46 @@ export function buildReviewBody(result: ReviewResult, options?: ReviewBodyOption
         const anchor = escapeInlineCode(`${i.file}:${i.line}`);
         lines.push(`<details><summary>Show suggested fix for <code>${anchor}</code></summary>`);
         lines.push('');
-        lines.push('```suggestion');
-        lines.push(i.suggestionCode.trim());
-        lines.push('```');
+        let suggestionCode = i.suggestionCode.trim();
+        if (anchorContext) {
+          const validation = validateSuggestionAgainstAnchor(i, i.suggestionCode, anchorContext);
+          suggestionCode = normalizeSuggestedChange(i.suggestionCode);
+          if (validation.valid) {
+            lines.push('```suggestion');
+            lines.push(suggestionCode);
+            lines.push('```');
+          } else {
+            const reason =
+              validation.reason ?? 'suggestion could not be verified against the diff hunks';
+            lines.push('```');
+            lines.push(suggestionCode);
+            lines.push('```');
+            lines.push('');
+            lines.push(`> ℹ️ Not one-click applicable: ${sanitizeMarkdown(reason)}`);
+            rawDowngraded = true;
+          }
+        } else {
+          lines.push('```suggestion');
+          lines.push(suggestionCode);
+          lines.push('```');
+        }
         lines.push('</details>');
+        renderedRawSuggestion = true;
+      }
+      if (rawDowngraded) {
+        try {
+          const rendered = formatFixPayloadMarkdown(
+            { prompt: buildFixWithAiPrompt(i), files: [i.file] },
+            `${i.file}:${i.line}`,
+          );
+          if (rendered) {
+            lines.push('');
+            lines.push(rendered);
+            promptRendered = true;
+          }
+        } catch {
+          // Fail-open: keep the plain finding when prompt rendering fails.
+        }
       }
       if (typeof i.validationEvidence === 'string' && i.validationEvidence.trim() !== '') {
         // Shell-validation evidence (opt-in): validator stdout attached as
@@ -861,13 +914,14 @@ export function buildReviewBody(result: ReviewResult, options?: ReviewBodyOption
         lines.push('```');
         lines.push('</details>');
       }
-      if (options?.emitFixPayload === true) {
+      if (options?.emitFixPayload === true && !promptRendered) {
         try {
-          const payload = buildFixPayload(i);
+          const payload = buildFixPayload(i, anchorContext);
           // Summary body above already renders the suggestion fence; keep only
           // the Fix-with-AI prompt to avoid a duplicate suggestion block.
-          if (i.suggestionCode?.trim()) payload.suggestedChange = undefined;
-          const rendered = formatFixPayloadMarkdown(payload, `${i.file}:${i.line}`);
+          if (i.suggestionCode?.trim() || renderedRawSuggestion)
+            payload.suggestedChange = undefined;
+          const rendered = formatFixPayloadMarkdown(payload, `${i.file}:${i.line}`, anchorContext);
           if (rendered) {
             lines.push('');
             lines.push(rendered);
