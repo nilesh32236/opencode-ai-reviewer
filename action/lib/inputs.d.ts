@@ -1,4 +1,4 @@
-import { type ActionMode, type CostTrackingVerbosity, DEFAULT_ALLOWLIST, type DocStyle, type FailOnSeverity, type LLMConfig, type ReviewEffort, type Severity, type VerdictMode, validateRunChecksCommand } from '@opencode-pr-agent/lib';
+import { type ActionMode, type CostTrackingVerbosity, DEFAULT_ALLOWLIST, type DocStyle, type FailOnSeverity, type LLMConfig, type ReviewEffort, type ReviewPreset, type Severity, type VerdictMode, validateRunChecksCommand } from '@opencode-pr-agent/lib';
 export { DEFAULT_ALLOWLIST, validateRunChecksCommand };
 /**
  * Parse and validate an optional timeout value from a raw string.
@@ -160,10 +160,14 @@ export interface ActionInputs {
     maxLinesPerFile: number;
     /** Whether the max_lines_per_file input was explicitly set by the workflow. */
     maxLinesPerFileExplicit: boolean;
-    /** Review effort preset (lite | balanced); unset means current behavior. */
+    /** Review effort preset (lite | balanced | max | adaptive); unset means current behavior. */
     reviewEffort?: ReviewEffort;
     /** Whether the review_effort input was explicitly set by the workflow. */
     reviewEffortExplicit: boolean;
+    /** Review noise preset (default | chill); unset uses config/default behavior. */
+    reviewPreset?: ReviewPreset;
+    /** Whether the review_preset input was explicitly set by the workflow. */
+    reviewPresetExplicit: boolean;
     /** Optional project context/description string. */
     projectContext?: string;
     /** Whether MCP (Model Context Protocol) servers are enabled. */

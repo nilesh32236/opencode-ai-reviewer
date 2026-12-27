@@ -392,8 +392,17 @@ export const ReviewConfigSchema = z.object({
   streamBatchSize: z.number().int().min(0).optional().default(0),
   effort: z.preprocess(
     (v) => (typeof v === 'string' ? v.trim().toLowerCase() : v),
-    z.enum(['lite', 'balanced']).optional().catch(undefined),
+    z.enum(['lite', 'balanced', 'max', 'adaptive']).optional().catch(undefined),
   ),
+  /** Per-setting explicit-override flags for adaptive effort routing. */
+  effortExplicitOverrides: z
+    .object({
+      batchSize: z.boolean().optional(),
+      maxLinesPerFile: z.boolean().optional(),
+      enableMetaVerification: z.boolean().optional(),
+    })
+    .optional()
+    .catch(undefined),
 });
 
 /** Zod schema validating audit configuration. */
@@ -864,7 +873,7 @@ export const PromptConfigSchema = z.object({
       streamBatchSize: z.number().int().min(0).optional(),
       effort: z.preprocess(
         (v) => (typeof v === 'string' ? v.trim().toLowerCase() : v),
-        z.enum(['lite', 'balanced']).optional().catch(undefined),
+        z.enum(['lite', 'balanced', 'max', 'adaptive']).optional().catch(undefined),
       ),
     })
     .optional(),

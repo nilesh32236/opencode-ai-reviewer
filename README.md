@@ -186,7 +186,8 @@ docs:
 | `audit_target_dir`       | —                                    | Directory to audit                             |
 | `max_files_per_batch`    | `3`                                  | Files per sub-agent batch                      |
 | `max_lines_per_file`     | `500`                                | Max lines per file included in context         |
-| `review_effort`          | _(unset = current behavior)_         | Effort preset trading depth for speed/cost: `lite` (2 files/batch, 200 lines/file, meta-verification off) or `balanced` (current defaults). Explicit `max_files_per_batch` / `max_lines_per_file` / `enable_meta_verification` always override the preset; invalid values warn and fall back to defaults |
+| `review_effort`          | _(unset = current behavior)_         | Effort preset trading depth for speed/cost: `lite` (2 files/batch, 200 lines/file, meta-verification off), `balanced` (current defaults), `max` (5 files/batch, 800 lines/file, meta-verification on), or `adaptive` (docs-only → `lite`, high-risk → `max`, otherwise `balanced`; deterministic, no extra model calls). Explicit `max_files_per_batch` / `max_lines_per_file` / `enable_meta_verification` always override the preset; invalid values warn and fall back to defaults |
+| `review_preset`          | _(unset = config/default)_           | Review noise preset for sensitivity filtering: `default` (legacy behavior) or `chill` (suppress minor/style/low-confidence noise). Explicit input wins over `review.sensitivity.reviewPreset` from config; invalid values warn and fall back to defaults |
 | `project_context`        | —                                    | Project description for review prompts         |
 | `enable_mcp`             | `false`                              | Enable MCP servers for context enrichment. **Security:** local MCP servers are spawned from npm at runtime and receive only an allowlisted subset of the parent environment (credentials such as `GITHUB_TOKEN` are NOT forwarded unless you pass them explicitly via `environment`/`allowedEnv`) — only configure trusted servers via the `mcp-servers` input. |
 | `include_strengths`      | `true`                               | Include positive feedback in output            |
@@ -229,7 +230,7 @@ Set `review_inline: false` in your workflow inputs or `.opencode-reviewer.yml` (
 ```yaml
 review:
   inline: true    # or false for summary-only
-  effort: lite    # or balanced (default unset = current behavior)
+  effort: lite    # lite | balanced | max | adaptive (default unset = current behavior)
   budget:
     enabled: false              # enable budget-based review adaptation (default: false — opt-in)
     summaryThreshold: 500       # PRs with >= this many diff lines use summary-only mode
@@ -255,14 +256,27 @@ ignores `review.effort` (no preset effect there).
 | ---------- | ------------------------- | ----------------- | ------------------------ |
 | _(unset)_  | current behavior          | current behavior  | configured value         |
 | `lite`     | `2`                       | `200`             | `false`                  |
-| `balanced` | current defaults (no overrides) | current defaults (no overrides) | configured value |
+| `balanced` | current defaults (no overrides) | current defaults (no overrides) | configured value         |
+| `max`      | `5`                       | `800`             | `true`                   |
+| `adaptive` | per PR: docs-only → `lite`, high-risk → `max`, else `balanced` | same routing | same routing |
 
 `lite` vs defaults: it reduces batch size 3 → 2. Its `maxLinesPerFile: 200` and
 `enableMetaVerification: false` already match the lib defaults, so against lib defaults only
 the batch size changes; against the Action input default (`max_lines_per_file: 500`) it also
-constrains per-file context 500 → 200.
+constrains per-file context 500 → 200. `max` opts into deeper batches, 800-line context, and
+meta-verification. `adaptive` adds no model calls: it reuses the deterministic docs-only check
+and, when JEV is enabled, the existing diff-risk gate's high-risk level (fail-open to
+`balanced` when the signal is unavailable).
 
 Rules: explicit `max_files_per_batch` / `max_lines_per_file` / `enable_meta_verification` (action inputs) and config-file `review.enableMetaVerification` always override the preset; an unset or invalid value logs a warning and falls back to current defaults without failing the run. An explicitly-set-but-invalid `review_effort` input blocks the config-file fallback (fail-open to defaults).
+
+#### Review noise preset (`review.sensitivity.reviewPreset` / `review_preset`)
+
+`review_preset` exposes the existing sensitivity review preset directly as an Action input:
+`default` preserves legacy filtering, while `chill` suppresses minor/style/low-confidence
+noise and keeps important findings. An explicit `review_preset` input wins over
+`review.sensitivity.reviewPreset` in the repo config; invalid input values warn and fall back
+to defaults (an explicitly invalid input blocks config fallback, matching `review_effort`).
 
 #### Per-path overrides
 

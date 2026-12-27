@@ -8,6 +8,7 @@ import {
   type FailOnSeverity,
   type LLMConfig,
   type ReviewEffort,
+  type ReviewPreset,
   type Severity,
   type VerdictMode,
   isDocStyle,
@@ -250,10 +251,14 @@ export interface ActionInputs {
   maxLinesPerFile: number;
   /** Whether the max_lines_per_file input was explicitly set by the workflow. */
   maxLinesPerFileExplicit: boolean;
-  /** Review effort preset (lite | balanced); unset means current behavior. */
+  /** Review effort preset (lite | balanced | max | adaptive); unset means current behavior. */
   reviewEffort?: ReviewEffort;
   /** Whether the review_effort input was explicitly set by the workflow. */
   reviewEffortExplicit: boolean;
+  /** Review noise preset (default | chill); unset uses config/default behavior. */
+  reviewPreset?: ReviewPreset;
+  /** Whether the review_preset input was explicitly set by the workflow. */
+  reviewPresetExplicit: boolean;
   /** Optional project context/description string. */
   projectContext?: string;
   /** Whether MCP (Model Context Protocol) servers are enabled. */
@@ -425,9 +430,26 @@ export function parseInputs(configLlm?: LLMConfig): ActionInputs {
       reviewEffort = parsed;
     } else {
       core.warning(
-        `Ignoring invalid review_effort "${reviewEffortRaw.trim()}". Must be "lite" or "balanced"; falling back to defaults.`,
+        `Ignoring invalid review_effort "${reviewEffortRaw.trim()}". Must be "lite", "balanced", "max", or "adaptive"; falling back to defaults.`,
       );
       reviewEffort = undefined;
+    }
+  }
+
+  const reviewPresetRaw = core.getInput('review_preset');
+  const reviewPresetExplicit = reviewPresetRaw.trim() !== '';
+  let reviewPreset: ReviewPreset | undefined;
+  if (!reviewPresetExplicit) {
+    reviewPreset = undefined;
+  } else {
+    const normalized = reviewPresetRaw.trim().toLowerCase();
+    if (normalized === 'default' || normalized === 'chill') {
+      reviewPreset = normalized;
+    } else {
+      core.warning(
+        `Ignoring invalid review_preset "${reviewPresetRaw.trim()}". Must be "default" or "chill"; falling back to defaults.`,
+      );
+      reviewPreset = undefined;
     }
   }
 
@@ -872,6 +894,8 @@ export function parseInputs(configLlm?: LLMConfig): ActionInputs {
     maxLinesPerFileExplicit,
     reviewEffort,
     reviewEffortExplicit,
+    reviewPreset,
+    reviewPresetExplicit,
     projectContext: core.getInput('project_context') || undefined,
     enableMCP: core.getInput('enable_mcp').trim().toLowerCase() === 'true',
     includeStrengths: core.getInput('include_strengths') !== 'false',
