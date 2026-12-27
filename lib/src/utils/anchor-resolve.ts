@@ -163,6 +163,7 @@ export async function resolveIssueAnchors<
     anchorText?: string;
     anchorStatus?: 'ok' | 'stale-anchor';
     anchorNote?: string;
+    textVerified?: boolean;
   },
 >(
   issues: T[],
@@ -174,31 +175,48 @@ export async function resolveIssueAnchors<
   let stale = 0;
   let unresolved = 0;
 
+  if (!Array.isArray(issues)) return { checked, rangeChecked, stale, unresolved };
+
   for (const issue of issues) {
-    const resolution = await resolveAnchor(
-      {
-        file: issue.file ?? '',
-        line: issue.line ?? 0,
-        ...(issue.anchorText !== undefined ? { anchorText: issue.anchorText } : {}),
-      },
-      sha,
-      readFileAt,
-    );
-    if (resolution.status === 'stale-anchor') {
+    try {
+      const resolution = await resolveAnchor(
+        {
+          file: issue.file ?? '',
+          line: issue.line ?? 0,
+          ...(issue.anchorText !== undefined ? { anchorText: issue.anchorText } : {}),
+        },
+        sha,
+        readFileAt,
+      );
+      issue.textVerified = resolution.textVerified;
+      if (resolution.status === 'stale-anchor') {
+        stale++;
+        unresolved++;
+        issue.anchorStatus = 'stale-anchor';
+        if (resolution.note) issue.anchorNote = resolution.note;
+      } else {
+        // Split by how the anchor was actually confirmed. `checked` counts only
+        // anchors whose source line was compared; `rangeChecked` counts those
+        // confirmed to exist and be in range only. Reporting a single merged
+        // number would be the false-green this module exists to remove, because
+        // a range-only anchor is exactly the kind that silently points at the
+        // wrong code after a file shifts.
+        if (resolution.textVerified) checked++;
+        else rangeChecked++;
+        issue.anchorStatus = 'ok';
+      }
+    } catch {
+      // One malformed or unreachable finding must not stop the batch. Mark it
+      // stale/unresolved rather than dropping it or failing publication.
       stale++;
       unresolved++;
-      issue.anchorStatus = 'stale-anchor';
-      if (resolution.note) issue.anchorNote = resolution.note;
-    } else {
-      // Split by how the anchor was actually confirmed. `checked` counts only
-      // anchors whose source line was compared; `rangeChecked` counts those
-      // confirmed to exist and be in range only. Reporting a single merged
-      // number would be the false-green this module exists to remove, because
-      // a range-only anchor is exactly the kind that silently points at the
-      // wrong code after a file shifts.
-      if (resolution.textVerified) checked++;
-      else rangeChecked++;
-      issue.anchorStatus = 'ok';
+      try {
+        issue.anchorStatus = 'stale-anchor';
+        issue.anchorNote = 'anchor could not be resolved';
+        issue.textVerified = false;
+      } catch {
+        // Ignore a finding whose fields cannot be mutated; it stays published.
+      }
     }
   }
   return { checked, rangeChecked, stale, unresolved };

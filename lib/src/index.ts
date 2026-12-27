@@ -89,6 +89,7 @@ export type {
 } from './opencode.js';
 export { GitHubHelper } from './utils/github.js';
 export {
+  annotateDiffScope,
   buildChecksSummaryOutput,
   normalizeVerdictMode,
   resolveReviewEvent,
@@ -391,6 +392,7 @@ export {
   buildTokenUsageSection,
   formatConfidenceLabel,
   formatIssueBullet,
+  formatIssueNotes,
   formatReachabilityLabel,
   getSeverityBadge,
   getSeverityPriority,

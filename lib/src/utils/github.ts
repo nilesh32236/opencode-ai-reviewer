@@ -397,6 +397,76 @@ export function validateInlinePositionsAgainstHunks(
 }
 
 /**
+ * Deterministically annotate findings with whether their file:line lies in the
+ * PR's changed diff hunks.
+ *
+ * Additive and fail-open: findings are never dropped or reordered. Anything
+ * outside the changed hunks (or lacking a valid file:line position) is marked
+ * `out-of-diff` with a human-readable note so it is not presented as
+ * current-code evidence. When the diff is unavailable or empty, scoping is
+ * skipped with a warning and existing range-only classification applies.
+ *
+ * @param issues - Findings to annotate; mutated in place.
+ * @param diffLines - Set of `"path:line"` keys present in the PR diff.
+ * @returns The same array, with `diffScope`/`diffScopeNote` stamped where possible.
+ * @since NEXT
+ */
+export function annotateDiffScope<
+  T extends {
+    file?: string;
+    line?: number;
+    diffScope?: 'in-diff' | 'out-of-diff';
+    diffScopeNote?: string;
+  },
+>(issues: T[], diffLines?: Set<string>): T[] {
+  try {
+    if (!Array.isArray(issues)) return [];
+    if (!(diffLines instanceof Set) || diffLines.size === 0) {
+      core.warning(
+        'Diff scoping skipped: PR diff is unavailable or empty — falling back to range-only classification',
+      );
+      return issues;
+    }
+    for (const issue of issues) {
+      try {
+        if (!issue || typeof issue !== 'object') continue;
+        const file = typeof issue.file === 'string' ? issue.file : '';
+        const line = issue.line;
+        if (
+          !file ||
+          typeof line !== 'number' ||
+          !Number.isFinite(line) ||
+          !Number.isInteger(line) ||
+          line < 1
+        ) {
+          issue.diffScope = 'out-of-diff';
+          issue.diffScopeNote = 'finding has no valid file:line position within the PR diff';
+          continue;
+        }
+        const key = `${file.replace(/^\/+/, '')}:${line}`;
+        if (diffLines.has(key)) {
+          issue.diffScope = 'in-diff';
+          if (issue.diffScopeNote !== undefined) issue.diffScopeNote = undefined;
+        } else {
+          issue.diffScope = 'out-of-diff';
+          issue.diffScopeNote = `line ${line} of ${file} is outside the PR changed hunks (not current-code evidence)`;
+        }
+      } catch {
+        try {
+          issue.diffScope = 'out-of-diff';
+          issue.diffScopeNote = 'finding could not be mapped to the PR diff';
+        } catch {
+          // Ignore an unreadable/frozen finding; never throw or drop it.
+        }
+      }
+    }
+  } catch {
+    core.warning('Diff scoping skipped: unexpected input — keeping findings unchanged');
+  }
+  return issues;
+}
+
+/**
  * Information about a single review comment thread on a PR.
  */
 /** Raw GraphQL response shape for a review thread node. */

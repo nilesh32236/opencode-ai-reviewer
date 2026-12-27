@@ -263,6 +263,8 @@ export interface TrustInputs {
   anchorsRangeChecked?: number;
   /** Findings whose anchor failed to resolve. */
   staleAnchors?: number;
+  /** Findings whose file:line falls outside the PR changed hunks. */
+  outOfDiffFindings?: number;
   /** Human-readable reasons the run was not exhaustive. */
   incompleteReasons?: string[];
   /**
@@ -398,6 +400,9 @@ export function buildReviewTrust(ledger: CoverageLedger, inputs: TrustInputs): R
     anchorsChecked: inputs.anchorsChecked ?? 0,
     anchorsRangeChecked: inputs.anchorsRangeChecked ?? 0,
     staleAnchors: inputs.staleAnchors ?? 0,
+    ...(inputs.outOfDiffFindings !== undefined
+      ? { outOfDiffFindings: inputs.outOfDiffFindings }
+      : {}),
     statement,
     ...(inputs.headContentExpected !== undefined
       ? { headContentExpected: inputs.headContentExpected }

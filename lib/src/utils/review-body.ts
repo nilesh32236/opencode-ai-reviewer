@@ -22,6 +22,7 @@ import {
 } from './function-scores.js';
 import { Logger } from './logger.js';
 import { escapeInlineCode, sanitizeMarkdown } from './markdown.js';
+import { redactSecrets } from './redact.js';
 import {
   estimateReviewMinutes,
   formatEffortMinutesLine,
@@ -500,6 +501,37 @@ export function formatConfidenceLabel(confidence?: 'high' | 'medium' | 'low'): s
  * @param issue - Issue to render.
  * @returns A markdown bullet string.
  */
+/**
+ * Format additive trust/verification notes attached to a finding (diff-scoping
+ * and stale-anchor explanations). Notes are model-free but still pass through
+ * secret redaction and markdown sanitization before rendering. Returns an
+ * empty string when the finding carries no notes so legacy output is
+ * byte-identical.
+ * @param issue - Finding carrying optional note fields.
+ * @returns Sanitized note suffix, or empty string.
+ * @since NEXT
+ */
+export function formatIssueNotes(
+  issue: Pick<ReviewIssue, 'diffScope' | 'diffScopeNote' | 'anchorNote' | 'anchorStatus'>,
+): string {
+  const notes: string[] = [];
+  try {
+    if (typeof issue.diffScopeNote === 'string' && issue.diffScopeNote.trim() !== '') {
+      notes.push(sanitizeMarkdown(redactSecrets(issue.diffScopeNote.trim())));
+    } else if (issue.diffScope === 'out-of-diff') {
+      notes.push('outside the PR changed hunks');
+    }
+    if (typeof issue.anchorNote === 'string' && issue.anchorNote.trim() !== '') {
+      notes.push(sanitizeMarkdown(redactSecrets(issue.anchorNote.trim())));
+    } else if (issue.anchorStatus === 'stale-anchor') {
+      notes.push('stale anchor');
+    }
+  } catch {
+    return '';
+  }
+  return notes.length > 0 ? `⚠️ ${notes.join(' · ')}` : '';
+}
+
 export function formatIssueBullet(issue: ReviewIssue): string {
   // Insert a zero-width space after each '/' so long file paths inside the
   // inline code span can break at directory boundaries on narrow viewports
@@ -511,7 +543,8 @@ export function formatIssueBullet(issue: ReviewIssue): string {
     typeof issue.validationEvidence === 'string' && issue.validationEvidence.trim() !== ''
       ? ' · ✅ Validated'
       : '';
-  return `- ${getSeverityBadge(issue.severity)} **[${getSeverityPriority(issue.severity)}] ${issue.severity.toUpperCase()}:** \`${codePath}\` — ${sanitizeMarkdown(issue.message)}${formatConfidenceLabel(issue.confidence)}${formatReachabilityLabel(issue)}${validated}`;
+  const notes = formatIssueNotes(issue);
+  return `- ${getSeverityBadge(issue.severity)} **[${getSeverityPriority(issue.severity)}] ${issue.severity.toUpperCase()}:** \`${codePath}\` — ${sanitizeMarkdown(issue.message)}${formatConfidenceLabel(issue.confidence)}${formatReachabilityLabel(issue)}${validated}${notes ? ` · ${notes}` : ''}`;
 }
 
 /**
@@ -587,6 +620,9 @@ export function formatTrustDetail(trust: ReviewTrust): string {
     parts.push(`${trust.anchorsRangeChecked} anchor(s) range-checked only`);
   }
   if (trust.staleAnchors > 0) parts.push(`**${trust.staleAnchors}** stale line anchor(s)`);
+  if (typeof trust.outOfDiffFindings === 'number' && trust.outOfDiffFindings > 0) {
+    parts.push(`${trust.outOfDiffFindings} out-of-diff finding(s)`);
+  }
   return parts.length > 0 ? parts.join(' · ') : 'See the coverage table below.';
 }
 
@@ -664,9 +700,11 @@ export function formatTrustSection(trust: ReviewTrust): string {
     })`,
   );
 
+  const outOfDiffSuffix =
+    typeof trust.outOfDiffFindings === 'number' ? `, ${trust.outOfDiffFindings} out-of-diff` : '';
   out.push(
     `- **Line anchors:** ${trust.anchorsChecked} verified (source line compared), ` +
-      `${trust.anchorsRangeChecked} range-checked only, ${trust.staleAnchors} stale`,
+      `${trust.anchorsRangeChecked} range-checked only, ${trust.staleAnchors} stale${outOfDiffSuffix}`,
   );
 
   out.push('');

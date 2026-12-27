@@ -5,10 +5,12 @@ import {
   GITHUB_REVIEW_BODY_LIMIT,
   GitLabAdapter,
   Logger,
+  annotateDiffScope,
   buildFunctionScoreOptions,
   collectFingerprintsFromBodies,
   countAtOrAboveSeverity,
   fingerprintForIssueFull,
+  formatIssueNotes,
   getErrorStatus,
   legacyInlineKey,
   mapFingerprintsToCommentIds,
@@ -260,6 +262,45 @@ export async function runReview(
     return;
   }
 
+  // Deterministic diff-scoping and anchor verification are default-on with an
+  // explicit config opt-out. Fetch the diff once here (GitHub's helper caches
+  // it, so postReview reuses the same result => zero extra API calls) so
+  // streaming findings are annotated too. Fail-open: an unavailable diff
+  // skips scoping with a warning and anchor resolution falls back to range.
+  const verifyAnchors = config.review.verifyAnchors !== false;
+  let diffLines: Set<string> | undefined;
+  let diffFailed = false;
+  if (verifyAnchors) {
+    try {
+      const diffProvider = gh as unknown as {
+        getDiffLinesWithStatus?: (
+          number: number,
+          headShaOrSignal?: string | AbortSignal,
+          signal?: AbortSignal,
+        ) => Promise<{ lines: Set<string>; failed: boolean }>;
+      };
+      if (typeof diffProvider.getDiffLinesWithStatus === 'function') {
+        const status =
+          gh instanceof GitLabAdapter
+            ? await diffProvider.getDiffLinesWithStatus(prNumber, signal)
+            : await diffProvider.getDiffLinesWithStatus(prNumber, pr.headSha, signal);
+        diffLines = status.lines;
+        diffFailed = status.failed;
+      } else if (typeof gh.getDiffLines === 'function') {
+        diffLines = await gh.getDiffLines(prNumber);
+      } else {
+        diffFailed = true;
+      }
+    } catch (err) {
+      diffFailed = true;
+      core.warning(
+        sanitize(
+          `Failed to fetch diff for anchor scoping: ${err instanceof Error ? err.message : String(err)}`,
+        ),
+      );
+    }
+  }
+
   let result: Awaited<ReturnType<typeof engine.reviewPR>>;
   try {
     result = await engine.reviewPR(
@@ -284,6 +325,13 @@ export async function runReview(
               body: string;
             }> = [];
             const batchSeen = new Set<string>();
+            if (verifyAnchors && !diffFailed && diffLines && diffLines.size > 0) {
+              try {
+                annotateDiffScope(batchResult.issues, diffLines);
+              } catch {
+                // Fail-open: note annotation must never stop streaming posts.
+              }
+            }
             for (const issue of batchResult.issues) {
               if (issue.inline && issue.file && issue.line) {
                 // Guard the inline-comment API against model-generated garbage:
@@ -319,6 +367,8 @@ export async function runReview(
                 // would drop it entirely (neither inline nor body).
                 if (streamedIssueKeys.has(key) || batchSeen.has(key)) continue;
                 batchSeen.add(key);
+                const notes = formatIssueNotes(issue);
+                const streamBody = `**${issue.severity.toUpperCase()}**: ${sanitizeMarkdown(redactSecrets(issue.message))}${notes ? ` · ${notes}` : ''}`;
                 pending.push({
                   issue,
                   key,
@@ -327,11 +377,8 @@ export async function runReview(
                   // redact secrets before posting so the value never lands in
                   // a PR comment visible to all repo readers.
                   body: issueFingerprint
-                    ? withFingerprintMarker(
-                        `**${issue.severity.toUpperCase()}**: ${sanitizeMarkdown(redactSecrets(issue.message))}`,
-                        issueFingerprint,
-                      )
-                    : `**${issue.severity.toUpperCase()}**: ${sanitizeMarkdown(redactSecrets(issue.message))}`,
+                    ? withFingerprintMarker(streamBody, issueFingerprint)
+                    : streamBody,
                 });
               }
             }
@@ -474,7 +521,11 @@ export async function runReview(
   // verified, which is honest. Silently dropping unresolvable findings would
   // hide real defects; silently publishing them as current would misattribute
   // them to a revision they do not describe.
-  finalResult = await applyAnchorResolution(finalResult, pr.headSha, process.cwd());
+  finalResult = await applyAnchorResolution(finalResult, pr.headSha, process.cwd(), {
+    enabled: verifyAnchors,
+    ...(diffLines ? { diffLines } : {}),
+    ...(diffFailed ? { diffFailed: true } : {}),
+  });
 
   const scoreOptions = buildFunctionScoreOptions(config.review.showFunctionScores, pr.changedFiles);
   // Persistent inline update-in-place (opt-in, default false): match new
