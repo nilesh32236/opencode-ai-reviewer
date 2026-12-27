@@ -14,7 +14,7 @@ import type { ConversationStateManager } from './conversation/state.js';
 import type { EventBus } from './event-bus/bus.js';
 import { emptyResult, parseJsonlFile } from './jsonl-parser.js';
 import type { LearningStore } from './learning/store.js';
-import { MCPManager } from './mcp/client.js';
+import type { MCPManager } from './mcp/client.js';
 import {
   buildReviewSubagent,
   ensureOutputDir,
@@ -563,7 +563,9 @@ function getValidFilePaths(files: Array<{ path?: unknown } | null | undefined>):
  * Wraps MCP context enrichment, learning-store queries, and OpenCode CLI invocation.
  */
 export class ReviewEngine {
-  private mcp: MCPManager;
+  private mcp?: MCPManager;
+  /** In-flight or settled lazy lookup for the optional MCP manager. @since NEXT */
+  private mcpLoader?: Promise<MCPManager | null>;
   private adapter: PlatformAdapter;
   private config: AgentConfig;
   private logger: Logger;
@@ -618,7 +620,6 @@ export class ReviewEngine {
     validateTimeoutMinutes(config.timeoutMinutes);
     this.config = config;
     this.adapter = adapter;
-    this.mcp = new MCPManager(config.mcpServers);
     this.logger = new Logger('ReviewEngine', { correlationId });
     // Resolve the effective correlation ID exactly once and reuse it for both
     // the engine's own log lines and pipeline event publishing. Without this,
@@ -627,6 +628,36 @@ export class ReviewEngine {
     // published events would not share the engine logs' trace ID.
     this.correlationId = this.logger.getCorrelationId();
     this.checkRuntimeNodeFloor();
+  }
+
+  /**
+   * Lazily import and construct the MCP manager on first MCP-enabled use.
+   * Returns null when MCP is disabled, no servers are configured, or the
+   * optional client module fails to load. Concurrent callers share one load.
+   * @since NEXT
+   */
+  private async getMcp(): Promise<MCPManager | null> {
+    if (this.mcp) return this.mcp;
+    if (!this.config.enableMCP || this.config.mcpServers.length === 0) return null;
+    if (!this.mcpLoader) {
+      this.mcpLoader = import('./mcp/client.js')
+        .then(({ MCPManager: Manager }) => {
+          const manager = new Manager(this.config.mcpServers);
+          this.mcp = manager;
+          return manager;
+        })
+        .catch((err: unknown) => {
+          this.logger.warn(
+            sanitizeString(
+              `MCP client unavailable, continuing without MCP: ${
+                err instanceof Error ? err.message : String(err)
+              }`,
+            ),
+          );
+          return null;
+        });
+    }
+    return this.mcpLoader;
   }
 
   /** Clear static dedup caches (for test isolation). */
@@ -1448,10 +1479,13 @@ export class ReviewEngine {
     let mcpDocs = '';
     if (this.config.enableMCP && this.config.mcpServers.length > 0) {
       try {
-        await this.mcp.connect(undefined, workingDirectory);
-        const libraries = detectLibraries(getValidFilePaths(pr.changedFiles), workingDirectory);
-        if (libraries.length > 0) {
-          mcpDocs = await this.getCachedMcpDocs(libraries);
+        const mcp = await this.getMcp();
+        if (mcp) {
+          await mcp.connect(undefined, workingDirectory);
+          const libraries = detectLibraries(getValidFilePaths(pr.changedFiles), workingDirectory);
+          if (libraries.length > 0) {
+            mcpDocs = await this.getCachedMcpDocs(libraries, mcp);
+          }
         }
       } catch (err) {
         this.logger.warn(
@@ -3881,14 +3915,17 @@ export class ReviewEngine {
     let mcpDocs = '';
     if (this.config.enableMCP && this.config.mcpServers.length > 0) {
       try {
-        await this.mcp.connect(undefined, workingDirectory);
-        const pr = cachedPR ?? (await this.adapter.getMR(prNumber));
-        const libraries = detectLibraries(
-          pr.changedFiles.map((f) => f.path),
-          workingDirectory,
-        );
-        if (libraries.length > 0) {
-          mcpDocs = await this.getCachedMcpDocs(libraries);
+        const mcp = await this.getMcp();
+        if (mcp) {
+          await mcp.connect(undefined, workingDirectory);
+          const pr = cachedPR ?? (await this.adapter.getMR(prNumber));
+          const libraries = detectLibraries(
+            pr.changedFiles.map((f) => f.path),
+            workingDirectory,
+          );
+          if (libraries.length > 0) {
+            mcpDocs = await this.getCachedMcpDocs(libraries, mcp);
+          }
         }
       } catch (err) {
         this.logger.warn(
@@ -4083,10 +4120,13 @@ export class ReviewEngine {
     let mcpDocs = '';
     if (this.config.enableMCP && this.config.mcpServers.length > 0) {
       try {
-        await this.mcp.connect(undefined, workingDirectory);
-        const libraries = detectLibrariesFromDir(targetDir, workingDirectory);
-        if (libraries.length > 0) {
-          mcpDocs = await this.getCachedMcpDocs(libraries);
+        const mcp = await this.getMcp();
+        if (mcp) {
+          await mcp.connect(undefined, workingDirectory);
+          const libraries = detectLibrariesFromDir(targetDir, workingDirectory);
+          if (libraries.length > 0) {
+            mcpDocs = await this.getCachedMcpDocs(libraries, mcp);
+          }
         }
       } catch (err) {
         this.logger.warn(
@@ -5891,8 +5931,8 @@ export class ReviewEngine {
     const start = Date.now();
 
     const mcpTask = this.mcp
-      .disconnect()
-      .catch(() => this.logger.warn('MCP disconnect failed during cleanup'));
+      ? this.mcp.disconnect().catch(() => this.logger.warn('MCP disconnect failed during cleanup'))
+      : Promise.resolve();
 
     const storeTask = this.learningStore
       ?.close()
@@ -6160,7 +6200,7 @@ export class ReviewEngine {
     return lessons;
   }
 
-  private async getCachedMcpDocs(libraries: string[]): Promise<string> {
+  private async getCachedMcpDocs(libraries: string[], mcp: MCPManager): Promise<string> {
     const now = Date.now();
     const key = ReviewEngine.mcpDocsKey(libraries);
     if (
@@ -6170,7 +6210,7 @@ export class ReviewEngine {
     ) {
       return this.mcpDocsCache.docs;
     }
-    const docs = await this.mcp.getLibraryDocs(libraries);
+    const docs = await mcp.getLibraryDocs(libraries);
     this.mcpDocsCache = { docs, libraries: key, timestamp: now };
     return docs;
   }

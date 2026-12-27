@@ -9,6 +9,8 @@ const {
   mockMCPConnect,
   mockMCPDisconnect,
   mockMCPGetLibraryDocs,
+  mockMCPManagerCtor,
+  mcpState,
   mockGitHubGetPR,
   mockRunOpenCode,
   mockParseJsonlFile,
@@ -27,6 +29,8 @@ const {
   const _mockMCPConnect = vi.fn();
   const _mockMCPDisconnect = vi.fn();
   const _mockMCPGetLibraryDocs = vi.fn();
+  const _mockMCPManagerCtor = vi.fn();
+  const _mcpState = { imports: 0, failImport: false };
   const _mockGitHubGetPR = vi.fn();
   const _mockGitHubGetDiffSince = vi.fn().mockResolvedValue('');
   const _mockGitHubGetOpenHumanThreads = vi.fn().mockResolvedValue('');
@@ -51,6 +55,9 @@ const {
   const _mockBuildDescribePrompt = vi.fn(() => 'describe prompt');
 
   class _MockMCPManager {
+    constructor() {
+      _mockMCPManagerCtor();
+    }
     connect = _mockMCPConnect;
     disconnect = _mockMCPDisconnect;
     getLibraryDocs = _mockMCPGetLibraryDocs;
@@ -106,6 +113,8 @@ const {
     mockMCPConnect: _mockMCPConnect,
     mockMCPDisconnect: _mockMCPDisconnect,
     mockMCPGetLibraryDocs: _mockMCPGetLibraryDocs,
+    mockMCPManagerCtor: _mockMCPManagerCtor,
+    mcpState: _mcpState,
     mockGitHubGetPR: _mockGitHubGetPR,
     mockRunOpenCode: _mockRunOpenCode,
     mockParseJsonlFile: _mockParseJsonlFile,
@@ -124,7 +133,13 @@ const {
 });
 
 vi.mock('../src/mcp/client.js', () => ({
-  MCPManager: MockMCPManager,
+  get MCPManager() {
+    mcpState.imports += 1;
+    if (mcpState.failImport) {
+      throw new Error('simulated MCP client load failure');
+    }
+    return MockMCPManager;
+  },
 }));
 
 vi.mock('../src/utils/github.js', () => ({
@@ -301,6 +316,8 @@ describe('ReviewEngine', () => {
 
   beforeEach(() => {
     vi.resetAllMocks();
+    mcpState.imports = 0;
+    mcpState.failImport = false;
     // Default git probe behavior for the codebase-index path: report empty
     // stdout so resolveCodebaseRoot falls back to the working directory (the
     // pre-async behavior) and the cache key stays the bare headSha.
@@ -619,6 +636,98 @@ describe('ReviewEngine', () => {
       await eng.reviewPR(pr);
 
       expect(mockMCPConnect).not.toHaveBeenCalled();
+    });
+
+    it('does not load the MCP client when enableMCP is false even with servers configured', async () => {
+      const eng = new ReviewEngine(
+        makeConfig({
+          enableMCP: false,
+          mcpServers: [{ name: 'context7', type: 'local', command: ['node', 'server.js'] }],
+        }),
+        mockAdapter,
+      );
+      mockRunOpenCode.mockResolvedValue({
+        success: true,
+        output: '',
+        durationMs: 1000,
+        tokensUsed: 100,
+      });
+      mockParseJsonlFile.mockResolvedValue(mockEmptyResult());
+
+      await eng.reviewPR(makePRContext({ number: 7001 }));
+
+      expect(mcpState.imports).toBe(0);
+      expect(mockMCPManagerCtor).not.toHaveBeenCalled();
+      expect(mockMCPConnect).not.toHaveBeenCalled();
+    });
+
+    it('lazily loads and constructs the MCP manager once across reviews', async () => {
+      const eng = new ReviewEngine(
+        makeConfig({
+          enableMCP: true,
+          mcpServers: [{ name: 'context7', type: 'local', command: ['node', 'server.js'] }],
+        }),
+        mockAdapter,
+      );
+      mockMCPConnect.mockResolvedValue(undefined);
+      mockMCPGetLibraryDocs.mockResolvedValue('');
+      mockRunOpenCode.mockResolvedValue({
+        success: true,
+        output: '',
+        durationMs: 1000,
+        tokensUsed: 100,
+      });
+      mockParseJsonlFile.mockResolvedValue(mockEmptyResult());
+
+      await eng.reviewPR(makePRContext({ number: 7002 }));
+      expect(mcpState.imports).toBe(1);
+      expect(mockMCPManagerCtor).toHaveBeenCalledTimes(1);
+
+      await eng.reviewPR(makePRContext({ number: 7003 }));
+      expect(mcpState.imports).toBe(1);
+      expect(mockMCPManagerCtor).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not load the MCP client when enableMCP is true but mcpServers is empty', async () => {
+      const eng = new ReviewEngine(makeConfig({ enableMCP: true, mcpServers: [] }), mockAdapter);
+      mockRunOpenCode.mockResolvedValue({
+        success: true,
+        output: '',
+        durationMs: 1000,
+        tokensUsed: 100,
+      });
+      mockParseJsonlFile.mockResolvedValue(mockEmptyResult());
+
+      await eng.reviewPR(makePRContext({ number: 7004 }));
+
+      expect(mcpState.imports).toBe(0);
+      expect(mockMCPManagerCtor).not.toHaveBeenCalled();
+      expect(mockMCPConnect).not.toHaveBeenCalled();
+    });
+
+    it('warns and continues the review when the lazy MCP import fails', async () => {
+      mcpState.failImport = true;
+      const warnSpy = vi.spyOn(Logger.prototype, 'warn');
+      const eng = new ReviewEngine(
+        makeConfig({
+          enableMCP: true,
+          mcpServers: [{ name: 'context7', type: 'local', command: ['node', 'server.js'] }],
+        }),
+        mockAdapter,
+      );
+      mockRunOpenCode.mockResolvedValue({
+        success: true,
+        output: '',
+        durationMs: 1000,
+        tokensUsed: 100,
+      });
+      mockParseJsonlFile.mockResolvedValue(mockEmptyResult());
+
+      const result = await eng.reviewPR(makePRContext({ number: 7005 }));
+
+      expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('MCP client unavailable'));
+      expect(mockMCPConnect).not.toHaveBeenCalled();
+      expect(result.verdict).toBeDefined();
     });
 
     it('does not fetch library docs when no libraries detected', async () => {
@@ -3210,17 +3319,47 @@ describe('ReviewEngine', () => {
   });
 
   describe('cleanup()', () => {
-    it('completes cleanup successfully', async () => {
+    const mcpConfig = makeConfig({
+      enableMCP: true,
+      mcpServers: [{ name: 'context7', type: 'local', command: ['node', 'server.js'] }],
+    });
+
+    async function makeMcpEngine(): Promise<ReviewEngine> {
+      const eng = new ReviewEngine(mcpConfig, mockAdapter);
+      mockMCPConnect.mockResolvedValue(undefined);
+      mockMCPGetLibraryDocs.mockResolvedValue('');
+      mockRunOpenCode.mockResolvedValue({
+        success: true,
+        output: '',
+        durationMs: 10,
+        tokensUsed: 1,
+      });
+      mockParseJsonlFile.mockResolvedValue(mockEmptyResult());
+      await eng.reviewPR(makePRContext({ number: 7100 }));
+      return eng;
+    }
+
+    it('completes cleanup without loading MCP when it was never used', async () => {
       mockMCPDisconnect.mockResolvedValue(undefined);
 
       await expect(engine.cleanup()).resolves.toBeUndefined();
+      expect(mcpState.imports).toBe(0);
+      expect(mockMCPDisconnect).not.toHaveBeenCalled();
+    });
+
+    it('completes cleanup successfully after MCP was initialized', async () => {
+      const eng = await makeMcpEngine();
+      mockMCPDisconnect.mockResolvedValue(undefined);
+
+      await expect(eng.cleanup()).resolves.toBeUndefined();
       expect(mockMCPDisconnect).toHaveBeenCalled();
     });
 
     it('handles MCP disconnect failure gracefully', async () => {
+      const eng = await makeMcpEngine();
       mockMCPDisconnect.mockRejectedValue(new Error('Disconnect failed'));
 
-      await expect(engine.cleanup()).resolves.toBeUndefined();
+      await expect(eng.cleanup()).resolves.toBeUndefined();
     });
 
     it('closes learning store when present', async () => {
@@ -3246,11 +3385,12 @@ describe('ReviewEngine', () => {
     });
 
     it('times out and warns when cleanup takes too long', async () => {
+      const eng = await makeMcpEngine();
       vi.useFakeTimers();
       try {
         mockMCPDisconnect.mockImplementation(() => new Promise(() => {}));
 
-        const cleanupPromise = engine.cleanup();
+        const cleanupPromise = eng.cleanup();
         await vi.advanceTimersByTimeAsync(15_000);
         await expect(cleanupPromise).resolves.toBeUndefined();
       } finally {
