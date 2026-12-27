@@ -18,9 +18,11 @@ import type {
 } from '../types/index.js';
 import { CircuitBreaker, countHttpError } from './circuit-breaker.js';
 import { getErrorStatus } from './errors.js';
+import type { SuggestionAnchorContext } from './fix-payload.js';
 import {
   MAX_FALLBACK_MAPPED_LINES,
   applyBodyNoiseBudget,
+  parseDiffHunkLineTexts,
   resolveNoiseBudget,
   stripNoiseBudget,
 } from './github.js';
@@ -728,7 +730,7 @@ export class GitLabAdapter implements PlatformAdapter {
   async getDiffLinesWithStatus(
     mrNumber: number,
     signal?: AbortSignal,
-  ): Promise<{ lines: Set<string>; failed: boolean }> {
+  ): Promise<{ lines: Set<string>; lineTexts?: Map<string, string>; failed: boolean }> {
     try {
       const diffText = await this.api<string>(
         `/merge_requests/${mrNumber}/diff`,
@@ -750,7 +752,11 @@ export class GitLabAdapter implements PlatformAdapter {
           `MR !${mrNumber} diff truncated: ${utf8ByteLength(diffText)} bytes exceeds cap of ${MAX_DIFF_TEXT_BYTES} (truncated:true)`,
         );
       }
-      return { lines: parseDiffHunkLines(truncatedText), failed: false };
+      return {
+        lines: parseDiffHunkLines(truncatedText),
+        lineTexts: parseDiffHunkLineTexts(truncatedText),
+        failed: false,
+      };
     } catch (err) {
       const status = getErrorStatus(err);
       const suffix = status !== undefined ? ` (status ${status})` : '';
@@ -1039,14 +1045,27 @@ export class GitLabAdapter implements PlatformAdapter {
     }
     const dedupedResult = { ...workingResult, issues: dedupedIssues };
 
+    let diffLines = new Set<string>();
+    let suggestionAnchorContext: SuggestionAnchorContext | undefined;
+    if (postInlineComments) {
+      const diffStatus = await this.getDiffLinesWithStatus(mrNumber, signal);
+      diffLines = diffStatus.lines;
+      if (!diffStatus.failed) {
+        suggestionAnchorContext = {
+          diffLines,
+          ...(diffStatus.lineTexts ? { lineTexts: diffStatus.lineTexts } : {}),
+        };
+      }
+    }
     const inlineComments = postInlineComments
       ? capInlineComments(
           buildInlineCommentsWithSpillover(
             dedupedResult,
-            await this.getDiffLines(mrNumber, signal),
+            diffLines,
             suppressLowConfidence,
             options?.emitFixPayload,
             resolveNoiseBudget(options),
+            suggestionAnchorContext,
           ).comments as unknown as InlineCommentPayload[],
         ).comments
       : [];
@@ -1082,10 +1101,14 @@ export class GitLabAdapter implements PlatformAdapter {
           (i) => !i.inline || !placedInlineKeys.has(`${i.file.replace(/^\//, '')}:${i.line}`),
         )
       : dedupedResult.issues;
-    const body = buildReviewBody(
-      applyBodyNoiseBudget(dedupedResult, issuesForBody, options),
-      stripNoiseBudget(options),
-    );
+    const body = buildReviewBody(applyBodyNoiseBudget(dedupedResult, issuesForBody, options), {
+      ...stripNoiseBudget(options),
+      ...(suggestionAnchorContext
+        ? { suggestionAnchorContext }
+        : options?.suggestionAnchorContext
+          ? { suggestionAnchorContext: options.suggestionAnchorContext }
+          : {}),
+    });
 
     const commentIds: Array<{
       file: string;

@@ -26,6 +26,7 @@ import {
   mergeSpilloverSummaries,
   normalizeNoiseBudget,
 } from './filter-findings.js';
+import type { SuggestionAnchorContext } from './fix-payload.js';
 import {
   extractFingerprintFromBody,
   filterIssuesByFingerprints,
@@ -235,6 +236,84 @@ export function parseDiffHunkLines(diffText: string): Set<string> {
   }
   flushHunk();
   return lines;
+}
+
+/**
+ * Parse a unified diff into a map from new-side `file:line` keys to the line's
+ * textual content (without the diff `+`/` ` prefix). Used to validate that a
+ * one-click suggestion preserves target indentation without an extra fetch.
+ * @param diffText - Raw unified diff text.
+ * @returns Map of `file:line` to new-side line text.
+ * @since NEXT
+ */
+export function parseDiffHunkLineTexts(diffText: string): Map<string, string> {
+  const texts = new Map<string, string>();
+  let currentFile = '';
+  const linesArray = diffText.split('\n');
+  const hunkRegex = /^@@\s+-[0-9,]+\s+\+([0-9]+)(?:,([0-9]+))?\s+@@/;
+  let hunkActive = false;
+  let hunkCount = 0;
+  let hunkWalked = 0;
+  let newLine = 0;
+
+  for (const line of linesArray) {
+    if (line.startsWith('\\')) continue;
+    if (line.startsWith('Binary')) continue;
+
+    if (line.startsWith('+++ b/')) {
+      currentFile = line.substring(6).trim();
+      hunkActive = false;
+      hunkWalked = 0;
+      hunkCount = 0;
+      continue;
+    }
+    if (line.startsWith('+++ /dev/null')) {
+      currentFile = '';
+      hunkActive = false;
+      hunkWalked = 0;
+      hunkCount = 0;
+      continue;
+    }
+    if (line.startsWith('diff --git') || line.startsWith('--- ')) {
+      hunkActive = false;
+      hunkWalked = 0;
+      hunkCount = 0;
+      continue;
+    }
+    const match = hunkRegex.exec(line);
+    if (match) {
+      if (currentFile) {
+        hunkActive = true;
+        hunkCount = match[2] !== undefined ? Number.parseInt(match[2], 10) : 1;
+        hunkWalked = 0;
+        newLine = Number.parseInt(match[1], 10);
+      } else {
+        hunkActive = false;
+      }
+      continue;
+    }
+    if (!hunkActive || !currentFile) continue;
+    if (line.startsWith('+')) {
+      texts.set(`${currentFile}:${newLine}`, line.substring(1));
+      newLine++;
+      hunkWalked++;
+    } else if (line.startsWith(' ')) {
+      texts.set(`${currentFile}:${newLine}`, line.substring(1));
+      newLine++;
+      hunkWalked++;
+    } else if (line.startsWith('-')) {
+      // Deletion: consumes no new-side line.
+    } else if (line === '') {
+      if (hunkWalked < hunkCount) {
+        texts.set(`${currentFile}:${newLine}`, '');
+        newLine++;
+        hunkWalked++;
+      }
+    } else {
+      hunkActive = false;
+    }
+  }
+  return texts;
 }
 
 /** Opt-in review gating mode mapped to the Pulls `createReview` event. */
@@ -583,7 +662,10 @@ export class GitHubHelper implements PlatformAdapter {
    * staleness across pushes is bounded by the short TTL; callers that need
    * strict freshness should call clearDiffLinesCache() when headSha changes.
    */
-  private diffLinesCache = new Map<string, { lines: Set<string>; ts: number }>();
+  private diffLinesCache = new Map<
+    string,
+    { lines: Set<string>; lineTexts?: Map<string, string>; ts: number }
+  >();
   private static readonly DIFF_CACHE_TTL_MS = 60_000;
   /**
    * Upper bound for diff-line entries so a long-lived helper serving many PRs
@@ -1078,11 +1160,15 @@ export class GitHubHelper implements PlatformAdapter {
     prNumber: number,
     headSha?: string,
     signal?: AbortSignal,
-  ): Promise<{ lines: Set<string>; failed: boolean }> {
+  ): Promise<{ lines: Set<string>; lineTexts?: Map<string, string>; failed: boolean }> {
     const cacheKey = headSha ? `${prNumber}:${headSha}` : `${prNumber}`;
     const cached = this.diffLinesCache.get(cacheKey);
     if (cached && Date.now() - cached.ts < GitHubHelper.DIFF_CACHE_TTL_MS) {
-      return { lines: new Set(cached.lines), failed: false };
+      return {
+        lines: new Set(cached.lines),
+        ...(cached.lineTexts ? { lineTexts: new Map(cached.lineTexts) } : {}),
+        failed: false,
+      };
     }
     try {
       const diffText = await this.api<string>(
@@ -1094,8 +1180,13 @@ export class GitHubHelper implements PlatformAdapter {
         signal,
       );
       const lines = parseDiffHunkLines(diffText);
-      this.setDiffLinesCache(cacheKey, lines);
-      return { lines: new Set(lines), failed: false };
+      const lineTexts = parseDiffHunkLineTexts(diffText);
+      this.setDiffLinesCache(cacheKey, lines, lineTexts);
+      return {
+        lines: new Set(lines),
+        lineTexts: new Map(lineTexts),
+        failed: false,
+      };
     } catch (err) {
       const status = getErrorStatus(err);
       const suffix = status !== undefined ? ` (status ${status})` : '';
@@ -1156,7 +1247,11 @@ export class GitHubHelper implements PlatformAdapter {
    * @param key - Cache key (PR number, optionally suffixed with head SHA).
    * @param lines - Parsed diff lines to cache.
    */
-  private setDiffLinesCache(key: string, lines: Set<string>): void {
+  private setDiffLinesCache(
+    key: string,
+    lines: Set<string>,
+    lineTexts?: Map<string, string>,
+  ): void {
     if (!this.diffLinesCache.has(key) && this.diffLinesCache.size > 0) {
       const now = Date.now();
       for (const [k, v] of this.diffLinesCache) {
@@ -1168,7 +1263,11 @@ export class GitHubHelper implements PlatformAdapter {
         if (!oldest.done) this.diffLinesCache.delete(oldest.value);
       }
     }
-    this.diffLinesCache.set(key, { lines, ts: Date.now() });
+    this.diffLinesCache.set(key, {
+      lines,
+      ...(lineTexts ? { lineTexts } : {}),
+      ts: Date.now(),
+    });
   }
 
   /**
@@ -1901,14 +2000,27 @@ export class GitHubHelper implements PlatformAdapter {
     // Severity-ordered inline budget (unlimited when unset — legacy output
     // byte-identical). Issues cut here stay unplaced, so they flow into
     // issuesForBody below and remain visible via the body cap accounting.
+    let diffLines = new Set<string>();
+    let suggestionAnchorContext: SuggestionAnchorContext | undefined;
+    if (postInlineComments) {
+      const diffStatus = await this.getDiffLinesWithStatus(prNumber, commitSha, signal);
+      diffLines = diffStatus.lines;
+      if (!diffStatus.failed) {
+        suggestionAnchorContext = {
+          diffLines,
+          ...(diffStatus.lineTexts ? { lineTexts: diffStatus.lineTexts } : {}),
+        };
+      }
+    }
     const builtInlineComments = postInlineComments
       ? capInlineComments(
           buildInlineCommentsWithSpillover(
             dedupedResult,
-            await this.getDiffLines(prNumber, commitSha, signal),
+            diffLines,
             suppressLowConfidence,
             options?.emitFixPayload,
             resolveNoiseBudget(options),
+            suggestionAnchorContext,
           ).comments as unknown as InlineCommentPayload[],
         ).comments
       : [];
@@ -1951,6 +2063,11 @@ export class GitHubHelper implements PlatformAdapter {
     };
     const body = buildReviewBody(applyBodyNoiseBudget(dedupedResult, issuesForBody, options), {
       ...stripNoiseBudget(options),
+      ...(suggestionAnchorContext
+        ? { suggestionAnchorContext }
+        : options?.suggestionAnchorContext
+          ? { suggestionAnchorContext: options.suggestionAnchorContext }
+          : {}),
       onTruncate: (info) => {
         truncation.bodyTruncated = info.truncated;
         truncation.bodyOriginalLength = info.originalLength;
@@ -2163,9 +2280,16 @@ export class GitHubHelper implements PlatformAdapter {
     signal?: AbortSignal,
   ): Promise<ReviewPostResult> {
     let diffLines: Set<string>;
+    let suggestionAnchorContext: SuggestionAnchorContext | undefined;
     try {
       const status = await this.getDiffLinesWithStatus(prNumber, commitSha, signal);
       diffLines = status.lines;
+      if (!status.failed) {
+        suggestionAnchorContext = {
+          diffLines,
+          ...(status.lineTexts ? { lineTexts: status.lineTexts } : {}),
+        };
+      }
     } catch (err) {
       core.warning(`Diff validation unavailable, posting summary-only review: ${err}`);
       diffLines = new Set<string>();
@@ -2190,6 +2314,7 @@ export class GitHubHelper implements PlatformAdapter {
         suppressLowConfidence,
         options?.emitFixPayload,
         resolveNoiseBudget(options),
+        suggestionAnchorContext,
       ).comments as unknown as InlineCommentPayload[],
     ).comments;
     this.stampInlineFingerprintMarkers(builtInlineComments, dedupedResult.issues);
@@ -2226,7 +2351,15 @@ export class GitHubHelper implements PlatformAdapter {
     let cachedFullBody: string | undefined;
     const fullBodyForSummary = (): string => {
       if (cachedFullBody === undefined) {
-        cachedFullBody = buildReviewBody(dedupedResult, options);
+        const bodyOptions = {
+          ...options,
+          ...(suggestionAnchorContext
+            ? { suggestionAnchorContext }
+            : options?.suggestionAnchorContext
+              ? { suggestionAnchorContext: options.suggestionAnchorContext }
+              : {}),
+        };
+        cachedFullBody = buildReviewBody(dedupedResult, bodyOptions);
       }
       return cachedFullBody;
     };
@@ -2320,6 +2453,11 @@ export class GitHubHelper implements PlatformAdapter {
     };
     const body = buildReviewBody(applyBodyNoiseBudget(dedupedResult, issuesForBody, options), {
       ...stripNoiseBudget(options),
+      ...(suggestionAnchorContext
+        ? { suggestionAnchorContext }
+        : options?.suggestionAnchorContext
+          ? { suggestionAnchorContext: options.suggestionAnchorContext }
+          : {}),
       onTruncate: (info) => {
         truncation.bodyTruncated = info.truncated;
         truncation.bodyOriginalLength = info.originalLength;
