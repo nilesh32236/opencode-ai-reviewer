@@ -228,7 +228,15 @@ async function run(): Promise<void> {
     const effortPreset = resolveReviewEffort(effectiveEffort);
     if (effortPreset && effectiveEffort) {
       core.info(`Using review effort preset: ${effectiveEffort}`);
+    } else if (effectiveEffort === 'adaptive') {
+      core.info('Using adaptive review effort routing (resolved per PR from diff signals)');
     }
+    // Sensitivity preset: explicit workflow input wins over the repo config;
+    // an explicitly-set-but-invalid input blocks config fallback (fail-open to
+    // defaults), mirroring review_effort.
+    const effectiveReviewPreset = inputs.reviewPresetExplicit
+      ? inputs.reviewPreset
+      : loadedConfig?.review?.sensitivity?.reviewPreset;
 
     const config: AgentConfig = {
       ...DEFAULT_CONFIG,
@@ -298,6 +306,14 @@ async function run(): Promise<void> {
           : (loadedConfig?.review?.verdictMode ?? inputs.verdictMode),
         streamComments: inputs.streamComments,
         streamBatchSize: inputs.streamBatchSize,
+        effort: effectiveEffort ?? undefined,
+        effortExplicitOverrides: {
+          batchSize: inputs.maxFilesPerBatchExplicit,
+          maxLinesPerFile: inputs.maxLinesPerFileExplicit,
+          enableMetaVerification:
+            inputs.enableMetaVerificationExplicit ||
+            loadedConfig?.review?.enableMetaVerification !== undefined,
+        },
         // When the workflow explicitly sets fail_on_severity it is authoritative
         // so a PR cannot disable its own gate by editing .opencode-reviewer.yml.
         // Only when the input is omitted does the repo config value apply.
@@ -406,6 +422,7 @@ async function run(): Promise<void> {
             loadedConfig?.review?.sensitivity?.ignorePatterns ??
             DEFAULT_CONFIG.review.sensitivity?.ignorePatterns,
         },
+        ...(effectiveReviewPreset !== undefined && { reviewPreset: effectiveReviewPreset }),
         categories: loadedConfig?.review?.categories ?? DEFAULT_CONFIG.review.categories,
         ...(loadedConfig?.review?.pathInstructions &&
           Object.keys(loadedConfig.review.pathInstructions).length > 0 && {

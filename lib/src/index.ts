@@ -585,9 +585,14 @@ export type { RepoMergeField } from './utils/repo-config-spec.js';
 export {
   REVIEW_EFFORT_PRESETS,
   parseReviewEffort,
+  resolveAdaptiveReviewEffort,
   resolveReviewEffort,
 } from './utils/review-effort.js';
-export type { ReviewEffortPreset } from './utils/review-effort.js';
+export type {
+  AdaptiveReviewEffort,
+  AdaptiveReviewEffortSignals,
+  ReviewEffortPreset,
+} from './utils/review-effort.js';
 export { countAtOrAboveSeverity, shouldFailOnSeverity } from './utils/threshold.js';
 export type { SeverityStats } from './utils/threshold.js';
 export { MINIMUM_NODE_VERSION, checkNodeFloor } from './utils/version.js';

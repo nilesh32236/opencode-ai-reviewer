@@ -45,6 +45,16 @@ describe('parseInputs() review_effort', () => {
     const balanced = parseInputs();
     expect(balanced.reviewEffort).toBe('balanced');
     expect(balanced.reviewEffortExplicit).toBe(true);
+
+    setInputs({ ...BASE_INPUTS, review_effort: 'MAX' });
+    const max = parseInputs();
+    expect(max.reviewEffort).toBe('max');
+    expect(max.reviewEffortExplicit).toBe(true);
+
+    setInputs({ ...BASE_INPUTS, review_effort: ' Adaptive ' });
+    const adaptive = parseInputs();
+    expect(adaptive.reviewEffort).toBe('adaptive');
+    expect(adaptive.reviewEffortExplicit).toBe(true);
   });
 
   it('leaves reviewEffort unset when the input is omitted', () => {
@@ -80,5 +90,39 @@ describe('parseInputs() review_effort', () => {
     expect(defaults.maxFilesPerBatchExplicit).toBe(false);
     expect(defaults.maxLinesPerFileExplicit).toBe(false);
     expect(defaults.enableMetaVerificationExplicit).toBe(false);
+  });
+});
+
+describe('parseInputs() review_preset', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it('parses default/chill case-insensitively', () => {
+    setInputs({ ...BASE_INPUTS, review_preset: ' Chill ' });
+    const chill = parseInputs();
+    expect(chill.reviewPreset).toBe('chill');
+    expect(chill.reviewPresetExplicit).toBe(true);
+
+    setInputs({ ...BASE_INPUTS, review_preset: 'DEFAULT' });
+    const preset = parseInputs();
+    expect(preset.reviewPreset).toBe('default');
+    expect(preset.reviewPresetExplicit).toBe(true);
+  });
+
+  it('leaves reviewPreset unset when omitted', () => {
+    setInputs({ ...BASE_INPUTS });
+    const inputs = parseInputs();
+    expect(inputs.reviewPreset).toBeUndefined();
+    expect(inputs.reviewPresetExplicit).toBe(false);
+    expect(mockWarning).not.toHaveBeenCalledWith(expect.stringContaining('review_preset'));
+  });
+
+  it('warns and falls back to unset on invalid values while keeping the explicit flag', () => {
+    setInputs({ ...BASE_INPUTS, review_preset: 'turbo' });
+    const inputs = parseInputs();
+    expect(inputs.reviewPreset).toBeUndefined();
+    expect(inputs.reviewPresetExplicit).toBe(true);
+    expect(mockWarning).toHaveBeenCalledWith(expect.stringContaining('review_preset'));
   });
 });

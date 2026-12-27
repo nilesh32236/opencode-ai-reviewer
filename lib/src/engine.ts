@@ -115,6 +115,7 @@ import {
 } from './utils/generated-files.js';
 import { resolveHeadContentPath, verifyHeadContent } from './utils/head-content.js';
 import {
+  type JevDiffRiskLevel,
   isJevCancelError,
   prefilterVerificationIssues,
   resolveJevTimeoutMs,
@@ -131,6 +132,7 @@ import { sanitizePromptInput } from './utils/prompt-sanitizer.js';
 import { analyzeBatchReachability } from './utils/reachability.js';
 import { withRetry } from './utils/retry.js';
 import { buildAgentsMdAttributionFooter } from './utils/review-body.js';
+import { resolveAdaptiveReviewEffort, resolveReviewEffort } from './utils/review-effort.js';
 import { applyReviewLabels } from './utils/review-labels.js';
 import {
   REPO_LINTERS_ENV,
@@ -155,6 +157,12 @@ import { checkNodeFloor as checkNodeFloorVersion } from './utils/version.js';
 
 /** Maximum number of batch chunks processed concurrently by `reviewPR`. */
 export const MAX_BATCH_CONCURRENCY = 8;
+
+/** Per-run effort preset values applied without mutating shared engine config. */
+interface ReviewEffortRuntimeOverrides {
+  maxLinesPerFile: number;
+  enableMetaVerification: boolean;
+}
 
 /**
  * Maximum character length of the assembled orchestrator context for the
@@ -1463,7 +1471,7 @@ export class ReviewEngine {
     }
 
     const workDir = workingDirectory || process.cwd();
-    const batchSize = this.config.batchSize || 3;
+    let batchSize = this.config.batchSize || 3;
 
     // Fetch delta context if previousHeadSha is provided
     let deltaContext: string | undefined;
@@ -1663,8 +1671,10 @@ export class ReviewEngine {
     // Incremental (delta) reviews re-check only new commits, so budget-mode
     // adaptation is skipped for them to avoid forcing summary/split on a small delta.
     const isIncremental = Boolean(previousHeadSha && previousHeadSha !== pr.headSha);
+    const adaptiveEffort = this.config.review.effort === 'adaptive';
     let budgetMode: ReviewBudgetMode = 'full';
     let totalDiffLines: number | undefined;
+    let gateLevel: JevDiffRiskLevel = 'unknown';
     if (!isIncremental) {
       totalDiffLines = files.reduce((sum, f) => sum + (f.additions || 0) + (f.deletions || 0), 0);
       budgetMode = this.determineBudgetMode(totalDiffLines);
@@ -1688,7 +1698,7 @@ export class ReviewEngine {
         // An empty path list is skipped too: the gate would send a
         // '(no files listed)' context for a guaranteed unknown.
         const gateDocsOnly = isDocsOnlyPaths(gatePaths);
-        if ((budgetMode !== 'full' || gateDocsOnly) && gatePaths.length > 0) {
+        if ((budgetMode !== 'full' || gateDocsOnly || adaptiveEffort) && gatePaths.length > 0) {
           const gate = await assessJevDiffRiskGate(
             {
               deterministic: budgetMode,
@@ -1708,6 +1718,7 @@ export class ReviewEngine {
               timeoutMs: Math.min(resolveJevTimeoutMs(), JEV_DIFF_RISK_GATE_TIMEOUT_CAP_MS),
             },
           );
+          gateLevel = gate.level;
           if (gate.budgetMode !== budgetMode) {
             // already info-logged inside assessJevDiffRiskGate
             budgetMode = gate.budgetMode;
@@ -1730,6 +1741,37 @@ export class ReviewEngine {
       }
     } else {
       this.logger.info('Skipping review budget adaptation for incremental (delta) review');
+    }
+
+    // Adaptive effort routing reuses only existing deterministic signals
+    // (docs-only path check + the Jev gate risk level when enabled) and adds
+    // no model calls. Missing/failed risk signals fall back to balanced.
+    const effortRuntime: ReviewEffortRuntimeOverrides = {
+      maxLinesPerFile: this.config.maxLinesPerFile,
+      enableMetaVerification: this.config.review.enableMetaVerification,
+    };
+    if (adaptiveEffort) {
+      const effortPaths = files.reduce<string[]>((acc, f) => {
+        if (f?.path && typeof f.path === 'string' && f.path.trim().length > 0) acc.push(f.path);
+        return acc;
+      }, []);
+      const docsOnly = isDocsOnlyPaths(effortPaths);
+      const highRisk = gateLevel === 'high';
+      const routed = resolveAdaptiveReviewEffort({ docsOnly, highRisk });
+      const routedPreset = resolveReviewEffort(routed);
+      const explicit = this.config.review.effortExplicitOverrides ?? {};
+      if (routedPreset) {
+        if (!explicit.batchSize) batchSize = routedPreset.batchSize;
+        if (!explicit.maxLinesPerFile) {
+          effortRuntime.maxLinesPerFile = routedPreset.maxLinesPerFile;
+        }
+        if (!explicit.enableMetaVerification) {
+          effortRuntime.enableMetaVerification = routedPreset.enableMetaVerification;
+        }
+      }
+      this.logger.info(
+        `Adaptive review effort routed to ${routed} (docsOnly=${docsOnly}, highRisk=${highRisk})`,
+      );
     }
 
     const tokenBudgetConfig = this.config.review.tokenBudget;
@@ -1769,6 +1811,7 @@ export class ReviewEngine {
       tokenBudgetConfig,
       false,
       blameData,
+      effortRuntime.maxLinesPerFile,
     );
     let openThreadsContext = '';
     try {
@@ -2034,6 +2077,7 @@ export class ReviewEngine {
           budgetedContext,
           repoInstructionsContext,
           coverage,
+          effortRuntime,
         );
         // A budgeted review never saw the dropped tail: degrade explicitly so
         // a truncated review can never synthesize a clean ready:true verdict
@@ -2140,6 +2184,7 @@ export class ReviewEngine {
           scaIssues,
           pr.changedFiles,
           { coverage, headSha: pr.headSha },
+          effortRuntime,
         );
 
         // Single-batch fast path still emits the streaming hook (batch 0 of 1)
@@ -2213,6 +2258,7 @@ export class ReviewEngine {
             tokenBudgetConfig,
             true,
             batchBlameData,
+            effortRuntime.maxLinesPerFile,
           );
           const context = mcpDocs
             ? batchContext + '\n\n## Library Documentation\n' + mcpDocs
@@ -2389,7 +2435,7 @@ export class ReviewEngine {
       this.logger.warn('Synthesis pass failed, falling back to merged batch results');
       if (tokenBudgetConfig?.enabled) {
         this.logTokenSavings(
-          this.computeTokenBudgetMetrics(files, tokenBudgetConfig, this.config.maxLinesPerFile),
+          this.computeTokenBudgetMetrics(files, tokenBudgetConfig, effortRuntime.maxLinesPerFile),
         );
       }
       const fallback = this.buildFallbackResult(
@@ -2413,6 +2459,7 @@ export class ReviewEngine {
         scaIssues,
         pr.changedFiles,
         { coverage, headSha: pr.headSha },
+        effortRuntime,
       );
     }
 
@@ -2461,7 +2508,7 @@ export class ReviewEngine {
 
       if (tokenBudgetConfig?.enabled) {
         this.logTokenSavings(
-          this.computeTokenBudgetMetrics(files, tokenBudgetConfig, this.config.maxLinesPerFile),
+          this.computeTokenBudgetMetrics(files, tokenBudgetConfig, effortRuntime.maxLinesPerFile),
         );
       }
 
@@ -2477,6 +2524,7 @@ export class ReviewEngine {
         scaIssues,
         pr.changedFiles,
         { coverage, headSha: pr.headSha },
+        effortRuntime,
       );
     } catch {
       this.logger.warn('Synthesis output parse failed, falling back to merged batch results');
@@ -2491,7 +2539,7 @@ export class ReviewEngine {
       );
       if (tokenBudgetConfig?.enabled) {
         this.logTokenSavings(
-          this.computeTokenBudgetMetrics(files, tokenBudgetConfig, this.config.maxLinesPerFile),
+          this.computeTokenBudgetMetrics(files, tokenBudgetConfig, effortRuntime.maxLinesPerFile),
         );
       }
       return await this.verifyReviewResult(
@@ -2506,6 +2554,7 @@ export class ReviewEngine {
         scaIssues,
         pr.changedFiles,
         { coverage, headSha: pr.headSha },
+        effortRuntime,
       );
     }
   }
@@ -2642,6 +2691,7 @@ export class ReviewEngine {
      * multi-agent dispatch passes as unaccounted for.
      */
     coverage?: CoverageLedger,
+    effortRuntime?: ReviewEffortRuntimeOverrides,
   ): Promise<ReviewResult> {
     const ledger = coverage ?? new CoverageLedger();
     const categories = this.getActiveAgentCategories();
@@ -2810,6 +2860,7 @@ export class ReviewEngine {
           scaIssues,
           pr.changedFiles,
           { coverage: ledger, headSha: pr.headSha },
+          effortRuntime,
         );
       }
       const failed: ReviewResult = {
@@ -2841,6 +2892,7 @@ export class ReviewEngine {
         scaIssues,
         pr.changedFiles,
         { coverage: ledger, headSha: pr.headSha },
+        effortRuntime,
       );
     }
 
@@ -3021,6 +3073,7 @@ export class ReviewEngine {
       scaIssues,
       pr.changedFiles,
       { coverage: ledger, headSha: pr.headSha },
+      effortRuntime,
     );
 
     // Single completion hook (the subagent path has no per-batch granularity):
@@ -5209,9 +5262,12 @@ export class ReviewEngine {
      * missing signal rather than an absent one.
      */
     trust?: { coverage: CoverageLedger; headSha: string },
+    effortRuntime?: ReviewEffortRuntimeOverrides,
   ): Promise<ReviewResult> {
     const coverage = trust?.coverage ?? new CoverageLedger();
     const headSha = trust?.headSha ?? '';
+    const enableMetaVerification =
+      effortRuntime?.enableMetaVerification ?? this.config.review.enableMetaVerification;
     let enrichedResult = result;
 
     // Lightweight reachability analysis — tag findings with theoreticalRisk and entryPointPath
@@ -5265,7 +5321,7 @@ export class ReviewEngine {
     // verification block below turns false and the LLM call is skipped.
     // Deterministic filters (filterFindings, noiseBudget) run downstream and
     // are intentionally untouched.
-    if (this.config.review.enableMetaVerification && enrichedResult.issues.length > 0) {
+    if (enableMetaVerification && enrichedResult.issues.length > 0) {
       try {
         const jevPrefilter = await prefilterVerificationIssues(enrichedResult.issues, {
           logger: this.logger,
@@ -5316,7 +5372,7 @@ export class ReviewEngine {
       }
     }
 
-    if (this.config.review.enableMetaVerification && enrichedResult.issues.length > 0) {
+    if (enableMetaVerification && enrichedResult.issues.length > 0) {
       try {
         const prompt = buildVerificationPrompt(
           { projectContext: this.config.projectContext.description || undefined },
@@ -6746,9 +6802,10 @@ export class ReviewEngine {
     tokenBudgetConfig?: TokenBudgetConfig,
     skipMetricsTracking = false,
     blameData?: Map<string, Map<number, BlameInfo>>,
+    maxLinesPerFileOverride?: number,
   ): { context: string; budgetMetrics?: TokenBudgetMetrics } {
     const parts: string[] = [];
-    const maxLines = this.config.maxLinesPerFile;
+    const maxLines = maxLinesPerFileOverride ?? this.config.maxLinesPerFile;
 
     let totalBaselineLines = 0;
     let totalBudgetedLines = 0;

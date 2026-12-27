@@ -842,8 +842,26 @@ export interface ReviewSensitivityConfig {
 export type FailOnSeverity = 'off' | 'critical' | 'important' | 'minor';
 
 /** Preset trading review depth for speed and cost. Unset means current behavior;
- * explicit per-setting values always override the preset. */
-export type ReviewEffort = 'lite' | 'balanced';
+ * explicit per-setting values always override the preset.
+ * `max` and `adaptive` are additive opt-ins (@since NEXT): `max` raises
+ * batch/context limits and enables meta-verification; `adaptive` routes
+ * deterministically per PR (docs-only → lite, high-risk → max, else balanced)
+ * without extra model calls. */
+export type ReviewEffort = 'lite' | 'balanced' | 'max' | 'adaptive';
+
+/**
+ * Per-setting explicit-override flags used by adaptive effort routing so
+ * workflow/config values always win over an engine-selected preset.
+ * @since NEXT
+ */
+export interface ReviewEffortExplicitOverrides {
+  /** True when the workflow explicitly set `max_files_per_batch`. */
+  batchSize?: boolean;
+  /** True when the workflow explicitly set `max_lines_per_file`. */
+  maxLinesPerFile?: boolean;
+  /** True when `enable_meta_verification` was explicitly set (input or config). */
+  enableMetaVerification?: boolean;
+}
 
 /** A single path-based routing rule: glob(s) mapped to suggested reviewers,
  * auto-labels, and/or a per-path review skip. Suggested reviewers are
@@ -1094,8 +1112,16 @@ export interface ReviewConfig {
    * meta-verification off already match the lib defaults, so vs lib defaults
    * only the batch size changes (vs the Action input default of 500 lines/file
    * it also constrains per-file context to 200).
-   * `balanced`: current defaults (no overrides). */
+   * `balanced`: current defaults (no overrides).
+   * `max`: larger batches (5 files/batch), deeper context (800 lines/file),
+   * and meta-verification on.
+   * `adaptive`: deterministic per-PR routing (docs-only → `lite`, high-risk →
+   * `max`, otherwise `balanced`) with no extra model calls.
+   * @since NEXT `max` and `adaptive` values. */
   effort?: ReviewEffort;
+  /** Per-setting explicit-override flags used by `adaptive` effort routing.
+   * @since NEXT */
+  effortExplicitOverrides?: ReviewEffortExplicitOverrides;
 }
 
 /** Configuration for deterministic hardcoded secret / credential scanning. */
@@ -2177,7 +2203,8 @@ export interface PromptConfig {
      * (default: 0 = per-batch). */
     streamBatchSize?: number;
     /** Effort preset trading review depth for speed/cost (unset = current
-     * behavior; explicit per-setting values always override the preset). */
+     * behavior; explicit per-setting values always override the preset).
+     * `lite` | `balanced` | `max` | `adaptive`; `max` and `adaptive` @since NEXT. */
     effort?: ReviewEffort;
   };
   /** Fix prompt configuration */
