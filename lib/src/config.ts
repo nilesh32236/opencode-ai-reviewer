@@ -335,6 +335,7 @@ const KNOWN_CONFIG_SHAPE: Record<string, ConfigShape> = {
     updateInPlace: null,
     autoResolveAddressed: null,
     emitChecksSummary: null,
+    verifyAnchors: null,
     suppressLowConfidence: null,
     excludePatterns: null,
     excludeAgentConfigs: null,
@@ -825,6 +826,9 @@ export function validateConfig(
     }
     if (typeof config.review.emitChecksSummary === 'boolean') {
       result.review.emitChecksSummary = config.review.emitChecksSummary;
+    }
+    if (typeof config.review.verifyAnchors === 'boolean') {
+      result.review.verifyAnchors = config.review.verifyAnchors;
     }
     if (typeof config.review.suppressLowConfidence === 'boolean') {
       result.review.suppressLowConfidence = config.review.suppressLowConfidence;

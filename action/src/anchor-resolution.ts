@@ -25,7 +25,8 @@
 
 import { promises as fs, existsSync } from 'node:fs';
 import path from 'node:path';
-import { resolveIssueAnchors } from '@opencode-pr-agent/lib';
+import * as core from '@actions/core';
+import { annotateDiffScope, resolveIssueAnchors } from '@opencode-pr-agent/lib';
 import type { ReviewResult } from '@opencode-pr-agent/lib';
 
 /**
@@ -71,37 +72,95 @@ export function createAnchorReader(rootDir: string): (file: string) => Promise<s
   };
 }
 
+/** Options controlling publication-time anchor resolution. */
+export interface ApplyAnchorResolutionOptions {
+  /**
+   * Default-on deterministic checks. Set false to skip diff scoping and
+   * quoted-line anchor verification entirely (legacy behavior).
+   */
+  enabled?: boolean;
+  /** Changed `"path:line"` keys from the PR diff, reused from the cached fetch. */
+  diffLines?: Set<string>;
+  /** True when the diff fetch failed (range-only fallback with warning). */
+  diffFailed?: boolean;
+}
+
 /**
- * Resolve every finding's anchor and fold the counts back into the trust block.
+ * Resolve every finding's anchor, deterministically scope findings to the PR
+ * diff, and fold the counts back into the trust block.
  *
  * Mutates and returns the result so the call site reads as one step at
- * publication. Never throws: a failure here degrades to "no anchors were
- * verified", which the trust block then states.
+ * publication. Never throws and never drops a finding: out-of-diff and stale
+ * findings are annotated with notes and remain readable. A missing/failed
+ * diff skips scoping with a warning, and resolution failures leave findings
+ * published.
  *
  * @param result - The result about to be published.
  * @param headSha - Commit the findings were computed against.
  * @param rootDir - Checkout root for the fallback reader.
- * @returns The same result, with anchor statuses and updated trust counts.
+ * @param opts - Opt-out and cached diff-scoping context.
+ * @returns The same result, with anchor/diff annotations and updated trust.
+ * @since NEXT
  */
 export async function applyAnchorResolution(
   result: ReviewResult,
   headSha: string,
   rootDir: string,
+  opts: ApplyAnchorResolutionOptions = {},
 ): Promise<ReviewResult> {
-  if (!result.trust || result.issues.length === 0) return result;
+  if (opts.enabled === false) return result;
+  if (result.issues.length === 0) return result;
+
+  // 1. Deterministic diff-scoping (fail-open: skip on missing/failed diff).
+  let scoped = false;
+  try {
+    if (opts.diffFailed) {
+      core.warning(
+        'Anchor diff scoping skipped: PR diff unavailable — falling back to range-only classification',
+      );
+    } else if (opts.diffLines instanceof Set && opts.diffLines.size > 0) {
+      annotateDiffScope(result.issues, opts.diffLines);
+      scoped = true;
+    } else {
+      core.warning(
+        'Anchor diff scoping skipped: PR diff is empty — falling back to range-only classification',
+      );
+    }
+  } catch {
+    core.warning('Anchor diff scoping failed — keeping existing range-only classification');
+  }
+
+  // 2. Quoted-line / range anchor resolution (fail-open: never drops findings).
   try {
     const counts = await resolveIssueAnchors(result.issues, headSha, createAnchorReader(rootDir));
+    if (!result.trust) return result;
+    const outOfDiffFindings = scoped
+      ? result.issues.filter((i) => i.diffScope === 'out-of-diff').length
+      : undefined;
     result.trust = {
       ...result.trust,
       anchorsChecked: counts.checked,
       anchorsRangeChecked: counts.rangeChecked,
       staleAnchors: counts.stale,
+      ...(outOfDiffFindings !== undefined ? { outOfDiffFindings } : {}),
     };
   } catch {
     // Leave the block at zero verified rather than guessing. A zero is a
     // truthful "we did not check"; a wrong positive is the thing this whole
-    // mechanism exists to prevent.
-    result.trust = { ...result.trust, anchorsChecked: 0, staleAnchors: 0 };
+    // mechanism exists to prevent. Diff-scope notes already stamped survive.
+    if (result.trust) {
+      result.trust = {
+        ...result.trust,
+        anchorsChecked: 0,
+        anchorsRangeChecked: 0,
+        staleAnchors: 0,
+        ...(scoped
+          ? {
+              outOfDiffFindings: result.issues.filter((i) => i.diffScope === 'out-of-diff').length,
+            }
+          : {}),
+      };
+    }
   }
   return result;
 }

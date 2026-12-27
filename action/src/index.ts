@@ -289,6 +289,9 @@ async function run(): Promise<void> {
         updateInPlace: loadedConfig?.review?.updateInPlace ?? inputs.updateInPlace,
         autoResolveAddressed: loadedConfig?.review?.autoResolveAddressed ?? true,
         emitChecksSummary: loadedConfig?.review?.emitChecksSummary ?? inputs.emitChecksSummary,
+        ...(loadedConfig?.review?.verifyAnchors !== undefined && {
+          verifyAnchors: loadedConfig.review.verifyAnchors,
+        }),
         // When the workflow explicitly sets verdict_mode it is authoritative
         // so a PR cannot weaken/strengthen its own gate by editing
         // .opencode-reviewer.yml. Only when the input is omitted does the

@@ -21,6 +21,7 @@ import { buildFixPayload, formatFixPayloadMarkdown } from './utils/fix-payload.j
 import { sanitizeMarkdown } from './utils/markdown.js';
 import {
   formatConfidenceLabel,
+  formatIssueNotes,
   formatReachabilityLabel,
   getSeverityBadge,
   getSeverityPriority,
@@ -598,7 +599,8 @@ function normalizeInlineBuildArgs(
  * @returns The rendered comment body.
  */
 function buildInlineCommentBody(issue: ReviewIssue, emitFix: boolean): string {
-  let body = `${getSeverityBadge(issue.severity)} **[${getSeverityPriority(issue.severity)}] ${issue.severity.toUpperCase()}**: ${sanitizeMarkdown(issue.message)}${formatConfidenceLabel(issue.confidence)}${formatReachabilityLabel(issue)}`;
+  const notes = formatIssueNotes(issue);
+  let body = `${getSeverityBadge(issue.severity)} **[${getSeverityPriority(issue.severity)}] ${issue.severity.toUpperCase()}**: ${sanitizeMarkdown(issue.message)}${formatConfidenceLabel(issue.confidence)}${formatReachabilityLabel(issue)}${notes ? ` · ${notes}` : ''}`;
   if (issue.suggestion) {
     body += `\n\n> 💡 **How to fix:** ${sanitizeMarkdown(issue.suggestion)}`;
   }

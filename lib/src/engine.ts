@@ -5581,7 +5581,22 @@ export class ReviewEngine {
     // findings a reader cares most about — the signal is honest and useless.
     // Reading the line now makes the same text-verified check available to
     // every finding, LLM and deterministic alike.
-    const anchored = await this.captureAnchorText(enrichedResult.issues, workDir, headSha);
+    let anchored: ReviewIssue[];
+    try {
+      anchored = await this.captureAnchorText(enrichedResult.issues, workDir, headSha);
+    } catch (err) {
+      // Fail-open: an anchor-text capture failure must never lose the review.
+      // Keep every finding stamped with the commit it was computed against so
+      // resolution degrades to range-only checks, and continue.
+      const reason = err instanceof Error ? err.message : String(err);
+      this.logger.warn(
+        `Anchor text capture failed — continuing with range-only anchors: ${reason}`,
+      );
+      anchored = enrichedResult.issues.map((issue) => ({
+        ...issue,
+        anchorSha: headSha || undefined,
+      }));
+    }
 
     // Condition 3: the delivered verdict carries the coverage that produced
     // it, so a reader of the comment can see what was searched and what was

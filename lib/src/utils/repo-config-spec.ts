@@ -79,6 +79,7 @@ export const REPO_CONFIG_MERGE_FIELDS: readonly RepoMergeField[] = [
   { key: 'review.updateInPlace', pick: (c) => getPath(c, 'review.updateInPlace') },
   { key: 'review.autoResolveAddressed', pick: (c) => getPath(c, 'review.autoResolveAddressed') },
   { key: 'review.emitChecksSummary', pick: (c) => getPath(c, 'review.emitChecksSummary') },
+  { key: 'review.verifyAnchors', pick: (c) => getPath(c, 'review.verifyAnchors') },
   {
     key: 'review.previousFingerprintCommentIds',
     pick: (c) => getPath(c, 'review.previousFingerprintCommentIds'),

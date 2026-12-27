@@ -118,6 +118,25 @@ export interface ReviewIssue {
   anchorStatus?: 'ok' | 'stale-anchor';
   /** Human-readable explanation when `anchorStatus` is `'stale-anchor'`. */
   anchorNote?: string;
+  /**
+   * Whether the captured source line was actually compared against the
+   * reviewed blob during anchor resolution. Additive; absent on legacy results.
+   * @since NEXT
+   */
+  textVerified?: boolean;
+  /**
+   * Deterministic diff-scoping classification: whether this finding's
+   * file:line falls inside the PR's changed hunks. Absent when the diff was
+   * unavailable or verification was opted out.
+   * @since NEXT
+   */
+  diffScope?: 'in-diff' | 'out-of-diff';
+  /**
+   * Human-readable explanation when `diffScope` is `'out-of-diff'` or the
+   * finding has no valid file:line position in the diff.
+   * @since NEXT
+   */
+  diffScopeNote?: string;
 }
 
 /** Previous fix iteration data for tracking progress across fix cycles. */
@@ -973,6 +992,15 @@ export interface ReviewConfig {
    */
   emitChecksSummary?: boolean;
   /**
+   * Deterministic publication-time anchor verification and diff scoping
+   * (default true). Findings outside the PR changed hunks are annotated
+   * `out-of-diff` with a note, and captured source lines are compared against
+   * the reviewed blob. Set false to skip these checks entirely. Fail-open:
+   * missing diff or unreadable source never drops a finding.
+   * @since NEXT
+   */
+  verifyAnchors?: boolean;
+  /**
    * Fingerprint → previously posted inline comment id used by
    * `updateInPlace` to PATCH matched threads. Accepts a Map or a plain
    * record; absent/empty falls back to create-only.
@@ -1700,6 +1728,11 @@ export interface ReviewTrust {
    * about a past revision and are labelled as such rather than presented as
    * findings about this one. */
   staleAnchors: number;
+  /** Findings whose file:line falls outside the PR changed hunks. Present when
+   * deterministic diff scoping ran.
+   * @since NEXT
+   */
+  outOfDiffFindings?: number;
   /**
    * One-sentence statement for humans. States what was and was not examined,
    * and never claims exhaustiveness it cannot demonstrate.
@@ -2085,6 +2118,12 @@ export interface PromptConfig {
      * @since NEXT
      */
     previousFingerprintCommentIds?: Map<string, number> | Record<string, number>;
+    /**
+     * Deterministic publication-time anchor verification and diff scoping
+     * (default true). Set false to skip these checks.
+     * @since NEXT
+     */
+    verifyAnchors?: boolean;
     /** Suppress low-confidence findings from review output (default: false) */
     suppressLowConfidence?: boolean;
     /** Patterns to exclude from review */
@@ -2450,6 +2489,7 @@ export const DEFAULT_CONFIG: AgentConfig = {
     updateInPlace: false,
     autoResolveAddressed: true,
     emitChecksSummary: false,
+    verifyAnchors: true,
     excludeAgentConfigs: true,
     showFunctionScores: false,
     showBlastRadius: false,

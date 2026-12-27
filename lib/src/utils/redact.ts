@@ -109,6 +109,10 @@ function redactIssue(issue: ReviewIssue): ReviewIssue {
       ? { suggestionCode: redactSecrets(issue.suggestionCode) }
       : {}),
     ...(issue.anchorText !== undefined ? { anchorText: redactSecrets(issue.anchorText) } : {}),
+    ...(issue.anchorNote !== undefined ? { anchorNote: redactSecrets(issue.anchorNote) } : {}),
+    ...(issue.diffScopeNote !== undefined
+      ? { diffScopeNote: redactSecrets(issue.diffScopeNote) }
+      : {}),
   };
 }
 

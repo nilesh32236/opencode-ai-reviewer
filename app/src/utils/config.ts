@@ -450,6 +450,7 @@ export function mergeRepoConfig(baseConfig: AgentConfig, workingDir?: string): A
   const updateInPlace = repoConfig?.review?.updateInPlace;
   const autoResolveAddressed = repoConfig?.review?.autoResolveAddressed;
   const emitChecksSummary = repoConfig?.review?.emitChecksSummary;
+  const verifyAnchors = repoConfig?.review?.verifyAnchors;
   const previousFingerprintCommentIds = repoConfig?.review?.previousFingerprintCommentIds;
   const excludeAgentConfigs = resolveExcludeAgentConfigs(repoConfig?.review);
   const notifications = repoConfig?.notifications;
@@ -508,6 +509,7 @@ export function mergeRepoConfig(baseConfig: AgentConfig, workingDir?: string): A
       ...(updateInPlace !== undefined && { updateInPlace }),
       ...(autoResolveAddressed !== undefined && { autoResolveAddressed }),
       ...(emitChecksSummary !== undefined && { emitChecksSummary }),
+      ...(verifyAnchors !== undefined && { verifyAnchors }),
       ...(previousFingerprintCommentIds !== undefined && { previousFingerprintCommentIds }),
       ...(excludeAgentConfigs !== undefined && { excludeAgentConfigs }),
     },
