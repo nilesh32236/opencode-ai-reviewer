@@ -225,6 +225,33 @@ describe('isAllowedMcpLocalCommand', () => {
     expect(isAllowedMcpLocalCommand(['node', 42])).toBe(false);
     expect(isAllowedMcpLocalCommand([])).toBe(false);
   });
+
+  it('accepts an absolute launcher only when it exactly matches a trusted executable', () => {
+    const verified = '/opt/github-mcp-server/bin/github-mcp-server';
+    const trusted = new Set([verified]);
+    expect(isAllowedMcpLocalCommand([verified, 'stdio'], { trustedExecutables: trusted })).toBe(
+      true,
+    );
+    expect(isAllowedMcpLocalCommand([verified, 'stdio'], trusted)).toBe(true);
+    expect(isAllowedMcpLocalCommand([verified, 'stdio'])).toBe(false);
+    expect(
+      isAllowedMcpLocalCommand([`${verified}-evil`, 'stdio'], { trustedExecutables: trusted }),
+    ).toBe(false);
+    expect(
+      isAllowedMcpLocalCommand(['/usr/bin/npx', 'evil@1.0.0'], { trustedExecutables: trusted }),
+    ).toBe(false);
+  });
+
+  it('still rejects unsafe args for a trusted launcher', () => {
+    const verified = '/opt/github-mcp-server/bin/github-mcp-server';
+    const trusted = new Set([verified]);
+    expect(
+      isAllowedMcpLocalCommand([verified, '--eval=evil()'], { trustedExecutables: trusted }),
+    ).toBe(false);
+    expect(isAllowedMcpLocalCommand([verified, './evil.js'], { trustedExecutables: trusted })).toBe(
+      false,
+    );
+  });
 });
 
 describe('isConfinedPath', () => {

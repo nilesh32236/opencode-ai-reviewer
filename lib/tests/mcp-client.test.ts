@@ -103,6 +103,14 @@ vi.mock('@modelcontextprotocol/sdk/client/stdio.js', () => ({
   StdioClientTransport: MockStdioClientTransport,
 }));
 
+const { mockResolveOfficialGithubMcpServer } = vi.hoisted(() => ({
+  mockResolveOfficialGithubMcpServer: vi.fn(),
+}));
+
+vi.mock('../src/mcp/official-github.js', () => ({
+  resolveOfficialGithubMcpServer: mockResolveOfficialGithubMcpServer,
+}));
+
 vi.mock('../src/utils/retry.js', () => ({
   // The retry mock must honour the signal. Otherwise a signal handed to
   // withRetry is silently dropped, no cancellation can ever be observed, and
@@ -122,6 +130,8 @@ vi.mock('../src/utils/retry.js', () => ({
   withRetryAndTimeout: vi.fn(async (fn: () => Promise<unknown>) => fn()),
 }));
 
+import { resetLegacyGithubMcpWarningForTesting } from '../src/mcp/servers.js';
+import { Logger } from '../src/utils/logger.js';
 import { withRetry } from '../src/utils/retry.js';
 
 // ─── Helpers ───────────────────────────────────────────────────────────────
@@ -181,6 +191,96 @@ describe('MCPManager', () => {
   });
 
   describe('connect()', () => {
+    it('resolves a managed official GitHub server and launches its trusted absolute binary', async () => {
+      mockConnect.mockResolvedValue(undefined);
+      mockListTools.mockResolvedValue({ tools: [{ name: 'search_code' }] });
+      mockResolveOfficialGithubMcpServer.mockResolvedValue({
+        name: 'github',
+        type: 'local',
+        managed: 'official-github',
+        command: ['/opt/verified/github-mcp-server', 'stdio'],
+        environment: {
+          GITHUB_TOKEN: 'managed-token',
+          GITHUB_PERSONAL_ACCESS_TOKEN: 'managed-token',
+        },
+      });
+
+      const manager = new MCPManager([
+        {
+          name: 'github',
+          type: 'local',
+          managed: 'official-github',
+          environment: { GITHUB_TOKEN: 'managed-token' },
+        },
+      ]);
+      await manager.connect();
+
+      expect(mockResolveOfficialGithubMcpServer).toHaveBeenCalledWith(
+        'managed-token',
+        expect.any(Logger),
+        expect.any(Object),
+      );
+      expect(mockStdioTransportCtor).toHaveBeenCalledWith(
+        expect.objectContaining({
+          command: '/opt/verified/github-mcp-server',
+          args: ['stdio'],
+          env: expect.objectContaining({ GITHUB_TOKEN: 'managed-token' }),
+        }),
+      );
+    });
+
+    it('skips only the official GitHub server when resolution fails and keeps Context7', async () => {
+      mockConnect.mockResolvedValue(undefined);
+      mockListTools.mockResolvedValue({ tools: [{ name: 'search' }] });
+      mockResolveOfficialGithubMcpServer.mockResolvedValue(null);
+
+      const manager = new MCPManager([
+        makeConfig({ name: 'context7' }),
+        {
+          name: 'github',
+          type: 'local',
+          managed: 'official-github',
+          environment: { GITHUB_TOKEN: 'managed-token' },
+        },
+      ]);
+      await manager.connect();
+
+      expect(mockResolveOfficialGithubMcpServer).toHaveBeenCalledTimes(1);
+      expect(mockStdioTransportCtor).toHaveBeenCalledTimes(1);
+      expect(mockStdioTransportCtor).toHaveBeenCalledWith(
+        expect.objectContaining({ command: 'npx' }),
+      );
+      expect(manager.getStatus()).toMatchObject({ initialized: true, connectedServers: 1 });
+    });
+
+    it('warns once for explicit legacy GitHub MCP package configs but still connects them', async () => {
+      resetLegacyGithubMcpWarningForTesting();
+      const warnSpy = vi.spyOn(Logger.prototype, 'warn');
+      mockConnect.mockResolvedValue(undefined);
+      mockListTools.mockResolvedValue({ tools: [{ name: 'search' }] });
+      try {
+        const manager = new MCPManager([
+          makeConfig({
+            name: 'github',
+            command: ['npx', '-y', '--quiet', '@modelcontextprotocol/server-github@2025.4.8'],
+            environment: { GITHUB_TOKEN: 'legacy-token' },
+          }),
+        ]);
+        await manager.connect();
+
+        expect(mockStdioTransportCtor).toHaveBeenCalledWith(
+          expect.objectContaining({ command: 'npx' }),
+        );
+        const deprecationWarnings = warnSpy.mock.calls.filter((args) =>
+          String(args[0]).includes('deprecated/archived'),
+        );
+        expect(deprecationWarnings).toHaveLength(1);
+      } finally {
+        warnSpy.mockRestore();
+        resetLegacyGithubMcpWarningForTesting();
+      }
+    });
+
     it('skips connection when no servers configured', async () => {
       const manager = new MCPManager([]);
       await manager.connect();

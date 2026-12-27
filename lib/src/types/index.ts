@@ -619,6 +619,11 @@ export interface MCPServerConfig {
    * (fail-open: invalid values are omitted from serialized output).
    * @since NEXT */
   cwd?: string;
+  /** Internal marker for built-in servers resolved lazily at connect time.
+   * Not accepted from user config (Zod strips unknown fields) and excluded
+   * from V1/V2 wire serializers.
+   * @since NEXT */
+  managed?: 'official-github';
 }
 
 /** Project-level context config fed into review prompts. */
