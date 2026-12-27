@@ -606,6 +606,32 @@ describe('parseInputs() require_opencode_checksum', () => {
   });
 });
 
+describe('parseInputs() cache_opencode_cli', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it('defaults to true when unset', () => {
+    setInputs({ ...BASE_INPUTS });
+    expect(parseInputs().cacheOpencodeCli).toBe(true);
+  });
+
+  it('parses explicit false as opt-out', () => {
+    setInputs({ ...BASE_INPUTS, cache_opencode_cli: 'false' });
+    expect(parseInputs().cacheOpencodeCli).toBe(false);
+    setInputs({ ...BASE_INPUTS, cache_opencode_cli: 'FALSE' });
+    expect(parseInputs().cacheOpencodeCli).toBe(false);
+  });
+
+  it('warns and falls back to true on invalid values', () => {
+    setInputs({ ...BASE_INPUTS, cache_opencode_cli: 'nope' });
+    expect(parseInputs().cacheOpencodeCli).toBe(true);
+    expect(mockWarning).toHaveBeenCalledWith(
+      expect.stringContaining('Ignoring invalid cache_opencode_cli "nope"'),
+    );
+  });
+});
+
 describe('parseInputs() github_token per-mode requirement (#955)', () => {
   beforeEach(() => {
     vi.clearAllMocks();

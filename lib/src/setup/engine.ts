@@ -324,6 +324,7 @@ export class SetupEngine {
     try {
       binaryPath = await resolveOpenCodePath(this.options.opencodeVersion || 'latest', minimum, {
         requireChecksum: this.options.requireChecksum,
+        cacheOpencodeCli: this.options.cacheOpencodeCli,
       });
     } catch (err) {
       return this.fail(

@@ -22,6 +22,7 @@
     "bench:check": "vitest bench --config vitest.benchmark.config.ts && tsx tests/benchmarks/reporter.ts"
   },
   "dependencies": {
+    "@actions/cache": "^4.0.1",
     "@actions/core": "^1.11.1",
     "@actions/exec": "^1.1.1",
     "@actions/io": "^1.1.3",

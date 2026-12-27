@@ -377,6 +377,11 @@ inputs:
     required: false
     default: 'true'
 
+  cache_opencode_cli:
+    description: 'Cache the verified OpenCode CLI binary across workflow runs with @actions/cache (keyed by version, platform, architecture, and expected digest when available). Only active on GitHub Actions when cache service env vars are present; any cache failure falls back to a fresh download. Default true; set to "false" to opt out.'
+    required: false
+    default: 'true'
+
   resume_on_network_error:
     description: 'Resume a failed opencode run via "opencode run --session <id>" when the failure looks like a transient network error, instead of restarting a full review. Default false (current behavior). Fail-open: a missing session id or resume error falls back to a normal full run.'
     required: false

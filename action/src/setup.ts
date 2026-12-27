@@ -49,6 +49,7 @@ export async function runSetup(
     ...(inputs.probeAllModels ? { probeAllModels: true } : { probeModels: [config.reviewModel] }),
     opencodeVersion: inputs.opencodeVersion,
     requireChecksum: inputs.requireOpencodeChecksum,
+    cacheOpencodeCli: inputs.cacheOpencodeCli,
     enforceNodeFloor: config.toolchain?.enforceNodeFloor ?? inputs.enforceNodeFloor ?? false,
     signal,
   });

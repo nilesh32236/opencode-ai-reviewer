@@ -68,6 +68,13 @@ export interface SetupEngineOptions {
    * `.checksum` is self-recorded, not independently verified.
    */
   requireChecksum?: boolean;
+  /**
+   * Persist the verified OpenCode CLI tool-cache directory across workflow
+   * runs with `@actions/cache` (default: true). Guarded to GitHub Actions with
+   * cache service env vars; any cache failure falls back to a fresh download.
+   * @since NEXT
+   */
+  cacheOpencodeCli?: boolean;
   /** Per-model connectivity probe timeout in milliseconds (default: 30000). */
   probeTimeoutMs?: number;
   /** Optional caller-owned deadline/cancellation signal for setup probes. */

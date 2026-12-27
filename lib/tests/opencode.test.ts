@@ -22,6 +22,8 @@ const {
   mockMarkIntegrityError,
   mockFetch,
   mockIsNetworkError,
+  mockRestoreCache,
+  mockSaveCache,
 } = vi.hoisted(() => {
   const _mockSpawn = vi.fn();
   const _mockExecFileSync = vi.fn();
@@ -57,6 +59,8 @@ const {
   const _mockFetch = vi.fn();
   // Faithful subset of the real isNetworkError classifier (the real one is
   // covered in retry.test.ts); sufficient for exercising the resume wiring.
+  const _mockRestoreCache = vi.fn();
+  const _mockSaveCache = vi.fn();
   const _mockIsNetworkError = vi.fn().mockImplementation((err: unknown) => {
     const text =
       typeof err === 'string'
@@ -90,6 +94,8 @@ const {
     mockMarkIntegrityError: _mockMarkIntegrityError,
     mockFetch: _mockFetch,
     mockIsNetworkError: _mockIsNetworkError,
+    mockRestoreCache: _mockRestoreCache,
+    mockSaveCache: _mockSaveCache,
   };
 });
 
@@ -121,6 +127,11 @@ vi.mock('@actions/tool-cache', () => ({
   extractZip: mockExtractZip,
   cacheDir: mockCacheDir,
   find: mockToolFind,
+}));
+
+vi.mock('@actions/cache', () => ({
+  restoreCache: mockRestoreCache,
+  saveCache: mockSaveCache,
 }));
 
 vi.mock('../src/utils/retry.js', () => ({
@@ -173,6 +184,7 @@ import { toV1ServersMap, toV2ServersMap } from '../src/mcp/servers.js';
 import {
   buildLLMProviderMap,
   buildMCPConfigBlock,
+  buildOpenCodeCacheKey,
   buildResumeArgs,
   buildReviewSubagent,
   buildUnattestedPathBinaryError,
@@ -181,6 +193,7 @@ import {
   configureGit,
   extractTaskId,
   getGitStatus,
+  isActionsCacheAvailable,
   isMCPConfigRejection,
   isNetworkErrorOutput,
   isValidResumeTaskId,
@@ -193,6 +206,7 @@ import {
   parseOpenCodeVersion,
   readAttestedDigest,
   resetOpenCodeState,
+  resolveCacheOpencodeCli,
   resolveDualEmitMCP,
   resolveDualEmitSubagentPermissions,
   resolveOpenCodePath,
@@ -3240,6 +3254,249 @@ describe('requireChecksum integrity gate', () => {
       expect(result).toBe('/cache/opencode/1.2.0/linux-x64/opencode');
       expect(core.warning).not.toHaveBeenCalled();
     });
+  });
+});
+
+describe('OpenCode CLI workflow cache', () => {
+  const CACHE_ENV_KEYS = [
+    'GITHUB_ACTIONS',
+    'ACTIONS_CACHE_URL',
+    'ACTIONS_RESULTS_URL',
+    'RUNNER_TOOL_CACHE',
+    'INPUT_CACHE_OPENCODE_CLI',
+    'INPUT_REQUIRE_OPENCODE_CHECKSUM',
+  ] as const;
+  const prevEnv: Partial<Record<(typeof CACHE_ENV_KEYS)[number], string>> = {};
+
+  beforeEach(async () => {
+    vi.clearAllMocks();
+    const fsModule = await import('fs');
+    (fsModule.existsSync as ReturnType<typeof vi.fn>).mockReturnValue(true);
+    (fsModule.readFileSync as ReturnType<typeof vi.fn>).mockReturnValue('');
+    for (const key of CACHE_ENV_KEYS) {
+      if (process.env[key] !== undefined) prevEnv[key] = process.env[key];
+      delete process.env[key];
+    }
+    process.env.GITHUB_ACTIONS = 'true';
+    process.env.ACTIONS_CACHE_URL = 'https://cache.example.invalid';
+    process.env.RUNNER_TOOL_CACHE = '/tmp/runner-tool-cache';
+    process.env.INPUT_REQUIRE_OPENCODE_CHECKSUM = 'false';
+    mockVersionOutput('opencode v1.2.3\n');
+    mockIoWhich.mockResolvedValue(null);
+    mockToolFind.mockReturnValue('');
+    mockFindChecksumAsset.mockReturnValue(null);
+    mockGetKnownChecksum.mockReturnValue(null);
+    mockFindDigestFromAssets.mockReturnValue(null);
+    mockVerifyChecksum.mockResolvedValue(true);
+    mockRestoreCache.mockResolvedValue(undefined);
+    mockSaveCache.mockResolvedValue(1);
+    mockFetch.mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          tag_name: 'v1.2.0',
+          assets: [
+            {
+              name: 'opencode-linux-x64.tar.gz',
+              browser_download_url: 'https://example.com/opencode-linux-x64.tar.gz',
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+    mockDownloadTool.mockResolvedValue('/tmp/opencode.tar.gz');
+    mockExtractTar.mockResolvedValue('/tmp/opencode-extracted');
+    mockExtractZip.mockResolvedValue('/tmp/opencode-extracted');
+    mockCacheDir.mockResolvedValue('/tmp/opencode-cached');
+    mockComputeSha256.mockResolvedValue('abc123');
+  });
+
+  afterEach(() => {
+    for (const key of CACHE_ENV_KEYS) {
+      const value = prevEnv[key];
+      if (value === undefined) {
+        delete process.env[key];
+      } else {
+        process.env[key] = value;
+      }
+      delete prevEnv[key];
+    }
+  });
+
+  it('resolves cache availability and opt-out helpers', () => {
+    expect(isActionsCacheAvailable()).toBe(true);
+    expect(resolveCacheOpencodeCli()).toBe(true);
+    process.env.INPUT_CACHE_OPENCODE_CLI = 'false';
+    expect(resolveCacheOpencodeCli()).toBe(false);
+    expect(resolveCacheOpencodeCli({ cacheOpencodeCli: true })).toBe(true);
+    // biome-ignore lint/performance/noDelete: absence is the condition under test
+    delete process.env.ACTIONS_CACHE_URL;
+    expect(isActionsCacheAvailable()).toBe(false);
+    process.env.ACTIONS_RESULTS_URL = 'https://results.example.invalid';
+    expect(isActionsCacheAvailable()).toBe(true);
+    process.env.GITHUB_ACTIONS = 'false';
+    expect(isActionsCacheAvailable()).toBe(false);
+  });
+
+  it('builds a deterministic key from version, platform, arch, and digest', () => {
+    const key = buildOpenCodeCacheKey('1.2.0', 'linux-x64', 'linux', 'a'.repeat(64));
+    expect(key).toBe(`opencode-cli-linux-linux-x64-1.2.0-${'a'.repeat(64)}`);
+    expect(buildOpenCodeCacheKey('1.2.0', 'linux-x64', 'linux')).toBe(
+      'opencode-cli-linux-linux-x64-1.2.0',
+    );
+  });
+
+  it('restores a verified cached binary and skips the download', async () => {
+    const fsModule = await import('fs');
+    (fsModule.existsSync as ReturnType<typeof vi.fn>).mockImplementation(
+      (p: string) => p.endsWith('.checksum') || p.endsWith('opencode'),
+    );
+    (fsModule.readFileSync as ReturnType<typeof vi.fn>).mockReturnValue('abc123\n');
+    mockRestoreCache.mockImplementation(async (_paths: string[], key: string) => key);
+    mockVersionOutput('opencode v1.18.35\n');
+
+    const result = await setupOpenCode('v1.2.0', undefined, undefined, {
+      requireChecksum: false,
+    });
+
+    expect(mockRestoreCache).toHaveBeenCalledWith(
+      [`/tmp/runner-tool-cache/opencode/1.2.0/${process.arch}`],
+      expect.stringContaining('opencode-cli-'),
+    );
+    expect(result).toMatch(/\/opencode$/);
+    expect(mockDownloadTool).not.toHaveBeenCalled();
+    expect(mockSaveCache).not.toHaveBeenCalled();
+  });
+
+  it('downloads, verifies, and saves a cold cache entry', async () => {
+    const result = await setupOpenCode('v1.2.0', undefined, undefined, {
+      requireChecksum: false,
+    });
+
+    expect(result).toBe('/tmp/opencode-cached/opencode');
+    expect(mockDownloadTool).toHaveBeenCalled();
+    expect(mockSaveCache).toHaveBeenCalledWith(
+      ['/tmp/opencode-cached'],
+      expect.stringContaining('opencode-cli-'),
+    );
+    const restoreKey = mockRestoreCache.mock.calls[0][1];
+    const saveKey = mockSaveCache.mock.calls[0][1];
+    expect(saveKey).toBe(restoreKey);
+  });
+
+  it('includes the pinned checksum in the key when available', async () => {
+    mockGetKnownChecksum.mockReturnValue('a'.repeat(64));
+    mockVerifyChecksum.mockResolvedValue(true);
+
+    await setupOpenCode('v1.2.0', undefined, undefined, { requireChecksum: false });
+
+    const key = mockRestoreCache.mock.calls[0][1];
+    expect(key).toContain('a'.repeat(64));
+  });
+
+  it('accepts a saved strict-mode entry whose digest sidecar matches the archive digest', async () => {
+    const fsModule = await import('fs');
+    (fsModule.existsSync as ReturnType<typeof vi.fn>).mockImplementation(
+      (p: string) =>
+        p.endsWith('.checksum') || p.endsWith('opencode') || p.endsWith('.cache-archive-digest'),
+    );
+    (fsModule.readFileSync as ReturnType<typeof vi.fn>).mockImplementation((p: string) =>
+      p.endsWith('.cache-archive-digest') ? 'archive-digest\n' : 'binary-hash\n',
+    );
+    mockRestoreCache.mockImplementation(async (_paths: string[], key: string) => key);
+    mockGetKnownChecksum.mockReturnValue('archive-digest');
+    mockComputeSha256.mockResolvedValue('binary-hash');
+    mockVersionOutput('opencode v1.18.35\n');
+
+    const result = await setupOpenCode('v1.2.0', undefined, undefined, {
+      requireChecksum: true,
+    });
+
+    expect(result).toMatch(/\/opencode$/);
+    expect(mockDownloadTool).not.toHaveBeenCalled();
+  });
+
+  it('rejects an unverifiable restored entry under strict mode and downloads fresh', async () => {
+    const fsModule = await import('fs');
+    (fsModule.existsSync as ReturnType<typeof vi.fn>).mockImplementation(
+      (p: string) => p.endsWith('.checksum') || p.endsWith('opencode'),
+    );
+    (fsModule.readFileSync as ReturnType<typeof vi.fn>).mockReturnValue('abc123\n');
+    mockRestoreCache.mockImplementation(async (_paths: string[], key: string) => key);
+    mockGetKnownChecksum.mockReturnValueOnce(null).mockReturnValue('pinned-hash');
+    mockFindDigestFromAssets.mockReturnValue(null);
+    mockVerifyChecksum.mockResolvedValue(true);
+
+    const result = await setupOpenCode('v1.2.0', undefined, undefined, {
+      requireChecksum: true,
+    });
+
+    expect(result).toBe('/tmp/opencode-cached/opencode');
+    expect(mockDownloadTool).toHaveBeenCalled();
+  });
+
+  it('rejects a restored entry whose checksum does not match the independent digest', async () => {
+    const fsModule = await import('fs');
+    (fsModule.existsSync as ReturnType<typeof vi.fn>).mockImplementation(
+      (p: string) => p.endsWith('.checksum') || p.endsWith('opencode'),
+    );
+    (fsModule.readFileSync as ReturnType<typeof vi.fn>).mockReturnValue('tampered\n');
+    mockRestoreCache.mockImplementation(async (_paths: string[], key: string) => key);
+    mockGetKnownChecksum.mockReturnValue('expected-digest');
+    mockComputeSha256.mockResolvedValue('tampered');
+
+    await setupOpenCode('v1.2.0', undefined, undefined, { requireChecksum: true });
+
+    expect(mockDownloadTool).toHaveBeenCalled();
+  });
+
+  it('falls back to download when cache env vars are absent', async () => {
+    // biome-ignore lint/performance/noDelete: absence is the condition under test
+    delete process.env.ACTIONS_CACHE_URL;
+
+    const result = await setupOpenCode('v1.2.0', undefined, undefined, {
+      requireChecksum: false,
+    });
+
+    expect(result).toBe('/tmp/opencode-cached/opencode');
+    expect(mockRestoreCache).not.toHaveBeenCalled();
+    expect(mockSaveCache).not.toHaveBeenCalled();
+    expect(mockDownloadTool).toHaveBeenCalled();
+  });
+
+  it('logs at debug and continues when restore throws', async () => {
+    mockRestoreCache.mockRejectedValue(new Error('cache unavailable'));
+
+    const result = await setupOpenCode('v1.2.0', undefined, undefined, {
+      requireChecksum: false,
+    });
+
+    expect(result).toBe('/tmp/opencode-cached/opencode');
+    expect(core.debug).toHaveBeenCalledWith(expect.stringContaining('cache restore failed'));
+    expect(mockDownloadTool).toHaveBeenCalled();
+  });
+
+  it('continues when save throws', async () => {
+    mockSaveCache.mockRejectedValue(new Error('save failed'));
+
+    const result = await setupOpenCode('v1.2.0', undefined, undefined, {
+      requireChecksum: false,
+    });
+
+    expect(result).toBe('/tmp/opencode-cached/opencode');
+    expect(core.debug).toHaveBeenCalledWith(expect.stringContaining('cache save failed'));
+  });
+
+  it('makes no cache calls when opted out', async () => {
+    const result = await setupOpenCode('v1.2.0', undefined, undefined, {
+      requireChecksum: false,
+      cacheOpencodeCli: false,
+    });
+
+    expect(result).toBe('/tmp/opencode-cached/opencode');
+    expect(mockRestoreCache).not.toHaveBeenCalled();
+    expect(mockSaveCache).not.toHaveBeenCalled();
+    expect(mockDownloadTool).toHaveBeenCalled();
   });
 });
 
